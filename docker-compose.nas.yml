@@ -61,7 +61,8 @@ services:
       # Four-part filenames are the authoritative local catalogue metadata.
       KTV_LIBRARY_FILENAME_METADATA_PREFERRED: "${KTV_LIBRARY_FILENAME_METADATA_PREFERRED:-true}"
       KTV_SCAN_ON_STARTUP: "${KTV_SCAN_ON_STARTUP:-true}"
-      KTV_SCAN_SCHEDULE_MINUTES: "${KTV_SCAN_SCHEDULE_MINUTES:-60}"
+      # 0 disables periodic full-tree scans to allow NAS HDD spindown; set e.g. 1440 for daily scans.
+      KTV_SCAN_SCHEDULE_MINUTES: "${KTV_SCAN_SCHEDULE_MINUTES:-0}"
       KTV_AVATAR_LIBRARY_PATH: /avatar-library
       KTV_DATA_PATH: /data
       KTV_MUSIC_PROVIDER_MIN_INTERVAL_MS: ${KTV_MUSIC_PROVIDER_MIN_INTERVAL_MS:-5000}

@@ -196,4 +196,31 @@ class LibraryScheduledScanWorkerTest {
 
         verify(coordinator).requestScan();
     }
+
+    @Test
+    void skipsWhenScheduleDisabledByDefaultZeroOrNegative(@TempDir Path tempDir) {
+        AppProperties defaultProps = new AppProperties();
+        org.junit.jupiter.api.Assertions.assertEquals(0, defaultProps.getScan().getScheduleMinutes());
+
+        AppProperties zeroProps = new AppProperties();
+        zeroProps.setLibraryMode(LibraryMode.EXTERNAL_READ_ONLY);
+        zeroProps.setSourceLibraryPath(tempDir.toString());
+        zeroProps.getScan().setScheduleMinutes(0);
+        org.junit.jupiter.api.Assertions.assertEquals(0, zeroProps.getScan().getScheduleMinutes());
+
+        AppProperties negativeProps = new AppProperties();
+        negativeProps.setLibraryMode(LibraryMode.EXTERNAL_READ_ONLY);
+        negativeProps.setSourceLibraryPath(tempDir.toString());
+        negativeProps.getScan().setScheduleMinutes(-5);
+        org.junit.jupiter.api.Assertions.assertEquals(0, negativeProps.getScan().getScheduleMinutes());
+
+        LibraryScanCoordinator coordinator = mock(LibraryScanCoordinator.class);
+        LibraryScanStateStore stateStore = mock(LibraryScanStateStore.class);
+        PlaybackPressureMonitor monitor = mock(PlaybackPressureMonitor.class);
+
+        new LibraryScheduledScanWorker(zeroProps, coordinator, stateStore, monitor).scheduledTick();
+        new LibraryScheduledScanWorker(negativeProps, coordinator, stateStore, monitor).scheduledTick();
+
+        verifyNoInteractions(coordinator, stateStore, monitor);
+    }
 }
