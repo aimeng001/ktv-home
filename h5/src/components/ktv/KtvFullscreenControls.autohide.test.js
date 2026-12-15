@@ -32,6 +32,7 @@ vi.mock('../../composables/useToast', async () => {
 })
 
 import KtvMediaSurface from './KtvMediaSurface.vue'
+import mediaSurfaceSource from './KtvMediaSurface.vue?raw'
 import { usePlayerStore } from '../../stores/player'
 
 describe('KtvMediaSurface 全屏播控 3 秒自隐藏与跑马灯', () => {
@@ -257,5 +258,58 @@ describe('KtvMediaSurface 全屏播控 3 秒自隐藏与跑马灯', () => {
     stage.click()
     await nextTick()
     expect(bottomPanel.classList.contains('hidden')).toBe(false)
+  })
+
+  it('指针点击切歌等动作按钮后立即释放焦点，OSD 隐藏时清理残留焦点，且 hover 高亮限定精确指针设备', async () => {
+    let nextCount = 0
+    app = createApp(KtvMediaSurface, {
+      fullscreen: true,
+      onNext: () => { nextCount += 1 }
+    })
+    app.use(pinia)
+    app.mount(root)
+    await nextTick()
+    await nextTick()
+
+    const nextBtn = Array.from(root.querySelectorAll('.fs-action-row .fs-act')).find(btn => btn.textContent.includes('切歌'))
+    const rewindBtn = root.querySelector('.fs-seek-btn[aria-label="快退 10 秒"]')
+    const backBtn = root.querySelector('.fs-topbar .fs-back-btn')
+    expect(nextBtn).toBeTruthy()
+    expect(rewindBtn).toBeTruthy()
+    expect(backBtn).toBeTruthy()
+
+    // 模拟指针点击：聚焦后派发 pointerdown + click，按钮必须主动 blur()
+    nextBtn.focus()
+    expect(document.activeElement).toBe(nextBtn)
+    nextBtn.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    nextBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
+    await nextTick()
+    expect(nextCount).toBe(1)
+    expect(document.activeElement).not.toBe(nextBtn)
+
+    rewindBtn.focus()
+    rewindBtn.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    rewindBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
+    await nextTick()
+    expect(document.activeElement).not.toBe(rewindBtn)
+
+    backBtn.focus()
+    backBtn.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    backBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
+    await nextTick()
+    expect(document.activeElement).not.toBe(backBtn)
+
+    // 键盘聚焦后，OSD 3 秒隐藏时也必须清理控制栏残留焦点
+    nextBtn.focus()
+    expect(document.activeElement).toBe(nextBtn)
+    root.querySelector('.media-stage').dispatchEvent(new MouseEvent('mousemove'))
+    vi.advanceTimersByTime(3100)
+    await nextTick()
+    expect(document.activeElement).not.toBe(nextBtn)
+
+    // CSS 校验：hover 高亮收敛到支持真鼠标悬停的设备，杜绝触屏 sticky hover
+    expect(mediaSurfaceSource).toContain('@media (hover: hover) and (pointer: fine)')
+    expect(mediaSurfaceSource).toMatch(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)[\s\S]*\.fs-act:not\(:disabled\):hover\s+\.fs-act-icon/)
+    expect(mediaSurfaceSource).toMatch(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)[\s\S]*\.fs-action-row:has\(\.fs-act:hover\)/)
   })
 })

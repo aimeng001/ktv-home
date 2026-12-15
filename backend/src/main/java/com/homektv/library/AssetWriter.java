@@ -33,7 +33,8 @@ public class AssetWriter {
     private static final Logger log = LoggerFactory.getLogger(AssetWriter.class);
     static final int MAX_IMAGE_BYTES = 10 * 1024 * 1024;
     static final int MAX_LYRIC_BYTES = 1 * 1024 * 1024;
-    static final long MAX_ARTIST_COVER_CACHE_BYTES = 1L * 1024 * 1024 * 1024;
+    static final long MAX_ARTIST_COVER_CACHE_BYTES = 4L * 1024 * 1024 * 1024;
+    static final long ARTIST_COVER_PREFLIGHT_BYTES = 1L * 1024 * 1024;
     private static final List<String> ARTIST_COVER_EXTENSIONS = List.of("jpg", "jpeg", "png", "webp");
 
     private final Path dataRoot;
@@ -69,11 +70,22 @@ public class AssetWriter {
 
     /** Write an artist avatar to an application-owned 2-char bucketed cache, keyed by artist identity. */
     public String writeArtistCover(String artistKey, byte[] image, String ext) {
+        return writeArtistCoverReplacing(artistKey, image, ext, null);
+    }
+
+    /**
+     * Writes an artist avatar while accounting for an existing cached file that will be removed
+     * immediately after commit, allowing size-reducing recrops even near the cache ceiling.
+     */
+    public String writeArtistCoverReplacing(String artistKey, byte[] image, String ext, String replacedRelPath) {
         String hash = digest(artistKey);
         String rel = "artist-covers/" + hash.substring(0, 2) + "/" + hash + "." + (ext == null ? "jpg" : ext);
         requireImageSize(image);
         Path target = dataRoot.resolve(rel);
         long previousSize = Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) ? safeFileSize(target) : 0L;
+        if (replacedRelPath != null && !replacedRelPath.isBlank() && !replacedRelPath.equals(rel)) {
+            previousSize = Math.max(previousSize, readableCachePath(replacedRelPath).map(AssetWriter::safeFileSize).orElse(0L));
+        }
         long delta = Math.max(0L, image.length - previousSize);
         if (delta > 0 && !hasArtistCoverCapacity(delta)) {
             throw new ApiException("ARTIST_COVER_CACHE_FULL", "歌手头像缓存已达到容量上限");
@@ -90,36 +102,65 @@ public class AssetWriter {
         }
     }
 
+    /** Returns configured artist cover cache byte limit (0 means unlimited total size). */
+    public long artistCoverCacheLimitBytes() {
+        if (props == null || props.getArtistAvatar() == null) {
+            return MAX_ARTIST_COVER_CACHE_BYTES;
+        }
+        return props.getArtistAvatar().getCoverCacheMaxBytes();
+    }
+
+    public record ArtistCoverCacheSummary(long usedBytes, long limitBytes, boolean full) {}
+
+    /** Returns live artist cover cache usage summary for admin progress reporting. */
+    public ArtistCoverCacheSummary artistCoverCacheSummary() {
+        long limitBytes = artistCoverCacheLimitBytes();
+        long scanned = currentArtistCoverBytes();
+        long safeUsed = Math.max(0L, scanned);
+        boolean full = scanned < 0 || (limitBytes > 0L && safeUsed > limitBytes - ARTIST_COVER_PREFLIGHT_BYTES);
+        return new ArtistCoverCacheSummary(safeUsed, limitBytes, full);
+    }
+
+    private long currentArtistCoverBytes() {
+        Path normalizedDataRoot = dataRoot.toAbsolutePath().normalize();
+        Path root = normalizedDataRoot.resolve("artist-covers").normalize();
+        if (!root.startsWith(normalizedDataRoot)) return -1L;
+        if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) return 0L;
+        if (Files.isSymbolicLink(root) || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return -1L;
+        try {
+            Path realDataRoot = normalizedDataRoot.toRealPath();
+            Path realRoot = root.toRealPath();
+            if (!realRoot.startsWith(realDataRoot)) return -1L;
+            synchronized (artistCoverCapacityLock) {
+                FileTime dirMtime = Files.getLastModifiedTime(realRoot, LinkOption.NOFOLLOW_LINKS);
+                if (cachedArtistCoverBytes < 0 || !Objects.equals(dirMtime, cachedArtistCoverDirMtime)) {
+                    long scanned = scanArtistCoverDirectoryBytes(realRoot);
+                    if (scanned < 0) return -1L;
+                    cachedArtistCoverBytes = scanned;
+                    cachedArtistCoverDirMtime = dirMtime;
+                }
+                return cachedArtistCoverBytes;
+            }
+        } catch (IOException failure) {
+            log.debug("歌手头像缓存容量无法确认：{}", failure.getMessage());
+            return -1L;
+        }
+    }
+
     /**
      * Checks whether one bounded network avatar can be added without exceeding
      * the application-owned artist-cover cache. This method never deletes a
      * file; the existing orphan sweeper remains the only cleanup mechanism.
      */
     public boolean hasArtistCoverCapacity(long incomingBytes) {
-        if (incomingBytes < 0 || incomingBytes > MAX_ARTIST_COVER_CACHE_BYTES) return false;
-        Path normalizedDataRoot = dataRoot.toAbsolutePath().normalize();
-        Path root = normalizedDataRoot.resolve("artist-covers").normalize();
-        if (!root.startsWith(normalizedDataRoot)) return false;
-        if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) return true;
-        if (Files.isSymbolicLink(root) || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return false;
-        try {
-            Path realDataRoot = normalizedDataRoot.toRealPath();
-            Path realRoot = root.toRealPath();
-            if (!realRoot.startsWith(realDataRoot)) return false;
-            synchronized (artistCoverCapacityLock) {
-                FileTime dirMtime = Files.getLastModifiedTime(realRoot, LinkOption.NOFOLLOW_LINKS);
-                if (cachedArtistCoverBytes < 0 || !Objects.equals(dirMtime, cachedArtistCoverDirMtime)) {
-                    long scanned = scanArtistCoverDirectoryBytes(realRoot);
-                    if (scanned < 0) return false;
-                    cachedArtistCoverBytes = scanned;
-                    cachedArtistCoverDirMtime = dirMtime;
-                }
-                return cachedArtistCoverBytes <= MAX_ARTIST_COVER_CACHE_BYTES - incomingBytes;
-            }
-        } catch (IOException failure) {
-            log.debug("歌手头像缓存容量无法确认：{}", failure.getMessage());
-            return false;
-        }
+        if (incomingBytes < 0) return false;
+        long limitBytes = artistCoverCacheLimitBytes();
+        if (limitBytes > 0L && incomingBytes > limitBytes) return false;
+        if (limitBytes <= 0L && incomingBytes > MAX_IMAGE_BYTES) return false;
+        long usedBytes = currentArtistCoverBytes();
+        if (usedBytes < 0) return false;
+        if (limitBytes <= 0L) return true;
+        return usedBytes <= limitBytes - incomingBytes;
     }
 
     private long scanArtistCoverDirectoryBytes(Path realRoot) throws IOException {
@@ -237,6 +278,24 @@ public class AssetWriter {
 
     Path dataRootForCleanup() {
         return dataRoot.toAbsolutePath().normalize();
+    }
+
+    /** Reads one verified bounded cache file safely inside dataRoot. */
+    public Optional<byte[]> readReadableCacheBytes(String relativePath) {
+        return readableCachePath(relativePath).flatMap(path -> {
+            try {
+                long size = Files.size(path);
+                if (size <= 0 || size > MAX_IMAGE_BYTES) return Optional.empty();
+                try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                    byte[] bytes = input.readNBytes(MAX_IMAGE_BYTES + 1);
+                    return bytes.length > 0 && bytes.length <= MAX_IMAGE_BYTES
+                            ? Optional.of(bytes) : Optional.empty();
+                }
+            } catch (IOException | RuntimeException failure) {
+                log.debug("资源缓存读取失败：{} - {}", relativePath, failure.getMessage());
+                return Optional.empty();
+            }
+        });
     }
 
     /** Deletes one verified application-owned cache file, if it still exists. */

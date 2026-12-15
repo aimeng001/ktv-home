@@ -1,5 +1,9 @@
 <template>
-  <footer class="ktv-bottom-dock" aria-label="底部播控栏">
+  <footer
+    ref="dockRootEl"
+    class="ktv-bottom-dock"
+    aria-label="底部播控栏"
+  >
     <div class="dock-inner">
       <!-- 左侧 5 个 IKTV 原版白线图标按钮 -->
       <div class="dock-group dock-left">
@@ -129,6 +133,7 @@ import { AudioLines } from 'lucide-vue-next'
 import { KTV_ASSETS } from './ktvCatalogPresets'
 import { VOLUME_STEP } from './ktvControlSteps'
 import { usePlayerStore } from '../../stores/player'
+import { usePointerBlurContainer } from '../../utils/controlButtonFocus'
 
 const props = defineProps({
   standbyLogoUrl: { type: String, default: '' }
@@ -148,8 +153,10 @@ defineEmits([
 
 const player = usePlayerStore()
 const assets = KTV_ASSETS
+const dockRootEl = ref(null)
 const pipSlotEl = ref(null)
 const logoLoadFailed = ref(false)
+usePointerBlurContainer(dockRootEl)
 
 watch(() => props.standbyLogoUrl, () => {
   logoLoadFailed.value = false
@@ -224,7 +231,6 @@ defineExpose({ pipSlotEl })
   border: 2px solid transparent;
   transition: background-color 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease, transform 0.18s ease;
 }
-.dock-circle:hover .dock-icon-ring,
 .dock-circle:focus-visible .dock-icon-ring {
   background: var(--iktv-blue);
   box-shadow: 0 0 18px var(--iktv-blue-glow);
@@ -232,6 +238,10 @@ defineExpose({ pipSlotEl })
 }
 .dock-circle:focus-visible {
   outline: none;
+}
+.dock-circle:not(:disabled):active .dock-icon-ring {
+  background: rgba(49, 130, 251, 0.35);
+  transform: scale(0.95);
 }
 .dock-circle.active .dock-icon-ring {
   border-color: rgba(49, 130, 251, 0.72);
@@ -241,19 +251,29 @@ defineExpose({ pipSlotEl })
   opacity: 0.45;
   cursor: not-allowed;
 }
-.dock-circle:disabled:hover .dock-icon-ring {
-  background: transparent;
-  box-shadow: none;
-  transform: none;
-}
 .dock-play-btn .dock-icon-ring {
   background: var(--iktv-blue);
   box-shadow: 0 0 18px var(--iktv-blue-glow);
 }
-.ktv-bottom-dock:has(.dock-circle:hover) .dock-play-btn:not(:hover) .dock-icon-ring,
-.ktv-bottom-dock:has(.dock-circle:focus-visible) .dock-play-btn:not(:focus-visible):not(:hover) .dock-icon-ring {
+.ktv-bottom-dock:has(.dock-circle:focus-visible) .dock-play-btn:not(:focus-visible) .dock-icon-ring {
   background: transparent;
   box-shadow: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .dock-circle:not(:disabled):hover .dock-icon-ring {
+    background: var(--iktv-blue);
+    box-shadow: 0 0 18px var(--iktv-blue-glow);
+    transform: scale(1.06);
+  }
+  .dock-circle:disabled:hover .dock-icon-ring {
+    background: transparent;
+    box-shadow: none;
+    transform: none;
+  }
+  .ktv-bottom-dock:has(.dock-circle:hover) .dock-play-btn:not(:hover) .dock-icon-ring {
+    background: transparent;
+    box-shadow: none;
+  }
 }
 .dock-png {
   width: clamp(32px, 2.4vw, 44px);
@@ -310,10 +330,14 @@ defineExpose({ pipSlotEl })
 .video-container.playing-passthrough {
   pointer-events: none;
 }
-.video-container:hover,
 .video-container:focus-visible {
   box-shadow: 0 0 0 2px var(--iktv-blue), 0 0 24px var(--iktv-blue-glow);
   outline: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .video-container:hover {
+    box-shadow: 0 0 0 2px var(--iktv-blue), 0 0 24px var(--iktv-blue-glow);
+  }
 }
 .pip-inner-shadow {
   position: absolute;
@@ -375,8 +399,10 @@ defineExpose({ pipSlotEl })
   pointer-events: none;
   z-index: 3;
 }
-.video-container:hover .pip-hover-tip {
-  opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  .video-container:hover .pip-hover-tip {
+    opacity: 1;
+  }
 }
 
 @media (max-width: 1180px) {

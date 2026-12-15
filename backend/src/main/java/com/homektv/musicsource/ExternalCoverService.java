@@ -93,7 +93,7 @@ public class ExternalCoverService {
         URI uri = validateUri(null, avatarUrl, true);
         byte[] bytes = guard.callFallback(() -> fetchBytesWithRedirects(
                 null, uri, timeout, true));
-        byte[] normalized = imageNormalizer.normalize(bytes);
+        byte[] normalized = imageNormalizer.normalizeAvatar(bytes);
         if (normalized != null && normalized.length >= 32) {
             AvatarImageQualityValidator.validateNormalizedBytes(normalized, true);
         }
@@ -109,7 +109,9 @@ public class ExternalCoverService {
         URI uri = validateUri(provider, coverUrl, false);
         byte[] bytes = guard.callMedia(provider, () -> fetchBytesWithRedirects(
                 provider, uri, timeout, false));
-        byte[] normalized = imageNormalizer.normalize(bytes);
+        byte[] normalized = artistAvatar
+                ? imageNormalizer.normalizeAvatar(bytes)
+                : imageNormalizer.normalize(bytes);
         if (artistAvatar && normalized != null && normalized.length >= 32) {
             AvatarImageQualityValidator.validateNormalizedBytes(normalized, false);
         }

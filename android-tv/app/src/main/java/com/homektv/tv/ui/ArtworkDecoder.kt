@@ -21,10 +21,35 @@ internal object ArtworkDecoder {
         profile: ArtworkProfile,
         decodeByteArray: (ByteArray, Int, Int, BitmapFactory.Options?) -> Bitmap? =
             { value, offset, length, options -> BitmapFactory.decodeByteArray(value, offset, length, options) },
-    ): Bitmap? = BitmapSafety.decode(
-        bytes = bytes,
-        maxDimension = profile.maxDimension,
-        maxPixels = profile.maxPixels,
-        decodeByteArray = decodeByteArray,
-    )
+    ): Bitmap? {
+        val decoded = BitmapSafety.decode(
+            bytes = bytes,
+            maxDimension = profile.maxDimension,
+            maxPixels = profile.maxPixels,
+            decodeByteArray = decodeByteArray,
+        ) ?: return null
+        if (profile != ArtworkProfile.AVATAR) {
+            return decoded
+        }
+        return cropAvatarTopBiasedSquare(decoded)
+    }
+
+    internal fun avatarSquareCropRect(width: Int, height: Int): IntArray? {
+        if (width <= 0 || height <= 0 || width == height) {
+            return null
+        }
+        val side = minOf(width, height)
+        val x = if (width > height) (width - side) / 2 else 0
+        val y = if (height > width) ((height - side) * 0.18f).toInt().coerceIn(0, height - side) else 0
+        return intArrayOf(x, y, side, side)
+    }
+
+    private fun cropAvatarTopBiasedSquare(bitmap: Bitmap): Bitmap {
+        val rect = avatarSquareCropRect(bitmap.width, bitmap.height) ?: return bitmap
+        val cropped = Bitmap.createBitmap(bitmap, rect[0], rect[1], rect[2], rect[3])
+        if (cropped != bitmap) {
+            bitmap.recycle()
+        }
+        return cropped
+    }
 }

@@ -66,6 +66,9 @@ app:
     default-enabled: ${KTV_MUSIC_SOURCES_ENABLED:true}
     default-providers: ${KTV_MUSIC_SOURCES_PROVIDERS:NETEASE,QQ,KUGOU,KUWO,ITUNES}
   artist-avatar:
+    cover-cache-max-mb: ${KTV_ARTIST_COVER_CACHE_MAX_MB:4096}
+    recrop-enabled: ${KTV_ARTIST_AVATAR_RECROP_ENABLED:true}
+    recrop-batch-size: ${KTV_ARTIST_AVATAR_RECROP_BATCH_SIZE:25}
     fallback-enabled: ${KTV_ARTIST_AVATAR_FALLBACK_ENABLED:true}
     fallback-daily-limit: ${KTV_ARTIST_AVATAR_FALLBACK_DAILY_LIMIT:2000}
   scan:

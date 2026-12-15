@@ -218,10 +218,14 @@ function backspace() {
   emit('update:modelValue', v.slice(0, -1))
 }
 
-function clearAll() {
+function resetTransientState() {
   resetMultiTap()
   isComposing.value = false
   composingDraft.value = null
+}
+
+function clearAll() {
+  resetTransientState()
   emit('update:modelValue', '')
 }
 
@@ -264,7 +268,7 @@ function focusInput() {
   inputEl.value?.focus()
 }
 
-defineExpose({ focusInput })
+defineExpose({ focusInput, resetTransientState })
 </script>
 
 <style scoped>

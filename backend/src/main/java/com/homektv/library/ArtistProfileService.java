@@ -34,6 +34,7 @@ public class ArtistProfileService {
 
     private final JdbcTemplate jdbc;
     private final ArtistDirectoryProjectionService directoryProjection;
+    private volatile AssetWriter assetWriter;
     private final Map<String, CachedAvatarKey> avatarKeyCache = Collections.synchronizedMap(
             new LinkedHashMap<>(256, 0.75f, true) {
                 @Override
@@ -50,6 +51,11 @@ public class ArtistProfileService {
     public ArtistProfileService(JdbcTemplate jdbc, ArtistDirectoryProjectionService directoryProjection) {
         this.jdbc = jdbc;
         this.directoryProjection = directoryProjection;
+    }
+
+    @Autowired(required = false)
+    void setAssetWriter(AssetWriter assetWriter) {
+        this.assetWriter = assetWriter;
     }
 
     /** Creates missing profiles only; reviewed metadata is never overwritten by a scan. */
@@ -203,12 +209,18 @@ public class ArtistProfileService {
 
     @Transactional
     public boolean setAvatarReady(String artistKey, String provider, String path) {
+        return setAvatarReady(artistKey, provider, path, 1);
+    }
+
+    @Transactional
+    public boolean setAvatarReady(String artistKey, String provider, String path, int cropVersion) {
+        int safeCropVersion = Math.max(0, cropVersion);
         boolean changed = jdbc.update("""
                 UPDATE artist_profiles
                 SET avatar_path=?, avatar_provider=?, avatar_status='READY',
-                    avatar_error=NULL, updated_at=now()
+                    avatar_error=NULL, avatar_crop_version=?, updated_at=now()
                 WHERE artist_key=?
-                """, path, provider, artistKey) > 0;
+                """, path, provider, safeCropVersion, artistKey) > 0;
         if (changed) {
             evictCachedAvatarKey(artistKey);
             try {
@@ -253,7 +265,7 @@ public class ArtistProfileService {
         boolean changed = jdbc.update("""
                 UPDATE artist_profiles
                 SET avatar_path=?, avatar_provider=?, avatar_external_id=?,
-                    avatar_status='READY', avatar_error=NULL, updated_at=now()
+                    avatar_status='READY', avatar_error=NULL, avatar_crop_version=1, updated_at=now()
                 WHERE artist_key=?
                 AND EXISTS (
                     SELECT 1 FROM artist_avatar_jobs job
@@ -355,7 +367,7 @@ public class ArtistProfileService {
         int updated = jdbc.update("""
                 UPDATE artist_profiles
                 SET avatar_path=NULL, avatar_provider=NULL, avatar_external_id=NULL,
-                    avatar_status='PENDING', avatar_error=NULL, updated_at=now()
+                    avatar_status='PENDING', avatar_error=NULL, avatar_crop_version=0, updated_at=now()
                 WHERE artist_key=? AND artist_kind IN ('PERSON', 'GROUP')
                 """, artistKey);
         if (updated > 0) {
@@ -420,7 +432,7 @@ public class ArtistProfileService {
                 List<String> batch = allMissingKeys.subList(start, Math.min(allMissingKeys.size(), start + pageSize));
                 jdbc.batchUpdate("""
                         UPDATE artist_profiles
-                        SET avatar_path=NULL, avatar_status='PENDING', avatar_error=NULL, updated_at=now()
+                        SET avatar_path=NULL, avatar_status='PENDING', avatar_error=NULL, avatar_crop_version=0, updated_at=now()
                         WHERE artist_key=? AND avatar_status='READY'
                         """, batch, batch.size(), (statement, key) -> statement.setString(1, key));
                 try {
@@ -496,6 +508,71 @@ public class ArtistProfileService {
         }
     }
 
+    public List<Profile> findPendingRecropProfiles(int limit, int targetCropVersion) {
+        int safeLimit = Math.max(1, Math.min(limit, 200));
+        try {
+            return jdbc.query("""
+                    SELECT p.artist_key, p.display_name, p.artist_kind, p.avatar_path,
+                           p.avatar_provider, p.avatar_external_id, p.avatar_status
+                    FROM artist_profiles p
+                    LEFT JOIN artist_directory_stats dir ON dir.artist_key = p.artist_key
+                    WHERE p.artist_kind IN ('PERSON', 'GROUP')
+                      AND p.avatar_status = 'READY'
+                      AND p.avatar_path IS NOT NULL
+                      AND trim(p.avatar_path) <> ''
+                      AND p.avatar_crop_version < ?
+                    ORDER BY COALESCE(dir.song_count, 0) DESC, p.updated_at ASC, p.artist_key ASC
+                    LIMIT ?
+                    """, (rs, index) -> new Profile(
+                    rs.getString("artist_key"), rs.getString("display_name"),
+                    rs.getString("artist_kind"), rs.getString("avatar_path"),
+                    rs.getString("avatar_provider"), rs.getString("avatar_external_id"),
+                    rs.getString("avatar_status")), targetCropVersion, safeLimit);
+        } catch (DataAccessException failure) {
+            log.debug("pending avatar recrop lookup unavailable: {}", failure.getMessage());
+            return List.of();
+        }
+    }
+
+    @Transactional
+    public boolean markAvatarRecropped(String artistKey, String expectedOldPath, String newPath, int cropVersion) {
+        if (artistKey == null || expectedOldPath == null || newPath == null) return false;
+        boolean changed = jdbc.update("""
+                UPDATE artist_profiles
+                SET avatar_path=?, avatar_crop_version=?, updated_at=now()
+                WHERE artist_key=? AND avatar_status='READY' AND avatar_path=?
+                """, newPath, cropVersion, artistKey, expectedOldPath) > 0;
+        if (changed) {
+            evictCachedAvatarKey(artistKey);
+            if (directoryProjection != null && !newPath.equals(expectedOldPath)) {
+                directoryProjection.updateAvatarPathAfterCommit(artistKey, newPath);
+            }
+        }
+        return changed;
+    }
+
+    @Transactional
+    public boolean markAvatarCropVersionIfUnchanged(String artistKey, String expectedPath, int cropVersion) {
+        if (artistKey == null || expectedPath == null) return false;
+        return jdbc.update("""
+                UPDATE artist_profiles
+                SET avatar_crop_version=?, updated_at=now()
+                WHERE artist_key=? AND avatar_path=?
+                """, cropVersion, artistKey, expectedPath) > 0;
+    }
+
+    public long countProfilesUsingAvatarPath(String avatarPath) {
+        if (avatarPath == null || avatarPath.isBlank()) return 0L;
+        try {
+            Long count = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM artist_profiles WHERE avatar_path=?",
+                    Long.class, avatarPath);
+            return count == null ? 0L : count;
+        } catch (DataAccessException failure) {
+            return 1L;
+        }
+    }
+
     public Map<String, Object> avatarProgressSummary() {
         Map<String, Object> out = new LinkedHashMap<>();
         try {
@@ -526,19 +603,38 @@ public class ArtistProfileService {
                     Long.class);
             out.put("queuedArtists", queuedArtists == null ? 0L : queuedArtists);
 
+            try {
+                Long recropPendingCount = jdbc.queryForObject("""
+                        SELECT COUNT(*)
+                        FROM artist_profiles
+                        WHERE artist_kind IN ('PERSON', 'GROUP')
+                          AND avatar_status = 'READY'
+                          AND avatar_path IS NOT NULL
+                          AND trim(avatar_path) <> ''
+                          AND avatar_crop_version < 1
+                        """, Long.class);
+                out.put("recropPendingCount", recropPendingCount == null ? 0L : recropPendingCount);
+            } catch (DataAccessException ignored) {
+                out.put("recropPendingCount", 0L);
+            }
+
             List<Map<String, Object>> recentErrors = jdbc.query("""
                     SELECT job.artist_key, job.provider, job.last_error, job.updated_at
                     FROM artist_avatar_jobs job
                     JOIN artist_profiles p ON p.artist_key = job.artist_key
                     WHERE job.last_error IS NOT NULL AND trim(job.last_error) <> ''
-                      AND job.status IN ('FAILED', 'REVIEW')
                       AND p.avatar_status NOT IN ('READY', 'AUTO_INITIAL')
-                      AND NOT EXISTS (
-                          SELECT 1 FROM artist_avatar_jobs active
-                          WHERE active.artist_key = job.artist_key
-                            AND active.status IN ('PENDING', 'PROCESSING')
+                      AND (
+                          (job.status IN ('FAILED', 'REVIEW')
+                           AND NOT EXISTS (
+                               SELECT 1 FROM artist_avatar_jobs active
+                               WHERE active.artist_key = job.artist_key
+                                 AND active.status IN ('PENDING', 'PROCESSING')
+                           ))
+                          OR job.status = 'PENDING'
                       )
-                    ORDER BY job.updated_at DESC
+                    ORDER BY CASE WHEN job.status IN ('FAILED', 'REVIEW') THEN 0 ELSE 1 END,
+                             job.updated_at DESC
                     LIMIT 5
                     """, (rs, index) -> {
                 Map<String, Object> row = new LinkedHashMap<>();
@@ -556,7 +652,29 @@ public class ArtistProfileService {
             out.putIfAbsent("unresolvedCount", 0L);
             out.putIfAbsent("queuedJobs", 0L);
             out.putIfAbsent("queuedArtists", 0L);
+            out.putIfAbsent("recropPendingCount", 0L);
             out.putIfAbsent("recentErrors", List.of());
+        }
+        if (assetWriter != null) {
+            var cache = assetWriter.artistCoverCacheSummary();
+            out.put("cacheUsedBytes", cache.usedBytes());
+            out.put("cacheLimitBytes", cache.limitBytes());
+            out.put("cacheFull", cache.full());
+            long queued = ((Number) out.getOrDefault("queuedArtists", 0L)).longValue();
+            if (cache.full() && queued > 0) {
+                out.put("blockedReason", ArtistAvatarWorker.CAPACITY_FULL_MESSAGE);
+            }
+        }
+        if (!out.containsKey("blockedReason")) {
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> errs = (List<Map<String, Object>>) out.getOrDefault("recentErrors", List.of());
+            long queued = ((Number) out.getOrDefault("queuedArtists", 0L)).longValue();
+            if (queued > 0 && !errs.isEmpty()) {
+                Object msg = errs.get(0).get("lastError");
+                if (msg != null && !String.valueOf(msg).isBlank()) {
+                    out.put("blockedReason", String.valueOf(msg));
+                }
+            }
         }
         return out;
     }

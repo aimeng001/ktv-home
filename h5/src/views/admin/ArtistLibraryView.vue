@@ -8,7 +8,7 @@
 
     <section class="stats-row"><article><span>歌手总数</span><strong>{{ total }}</strong><small>当前筛选结果</small></article><article><span>待复核</span><strong>{{ pendingCount }}</strong><small>当前页类型尚未确认</small></article><article><span>已选择</span><strong>{{ selectedKeys.size }}</strong><small>可批量分析</small></article></section>
     <div v-if="avatarProgressState === 'error'" class="avatar-progress-bar avatar-progress-error"><span>头像进度获取失败</span><button type="button" class="link" @click="refreshAvatarProgress">重试</button></div>
-    <div v-if="avatarProgress" class="avatar-progress-bar"><span>头像刮削：已缓存 <strong>{{ avatarProgress.readyCount || 0 }}</strong><template v-if="avatarProgress.autoInitialCount"> (首字徽章 <strong>{{ avatarProgress.autoInitialCount }}</strong>)</template> / {{ avatarProgress.totalArtists || 0 }}</span><span>队列待处理 <strong>{{ avatarProgress.queuedArtists != null ? avatarProgress.queuedArtists : avatarProgress.queuedJobs || 0 }}</strong><template v-if="avatarProgress.queuedArtists != null"> 位歌手</template><small v-if="avatarProgress.queuedJobs && avatarProgress.queuedArtists != null && avatarProgress.queuedJobs !== avatarProgress.queuedArtists"> (作业数: {{ avatarProgress.queuedJobs }})</small></span><span>未命中/待复核 <strong>{{ avatarProgress.unresolvedCount || 0 }}</strong></span><span v-if="latestAvatarError" class="avatar-error-note" :title="latestAvatarError">最近错误：{{ latestAvatarError }}</span></div>
+    <div v-if="avatarProgress" class="avatar-progress-bar"><span>头像刮削：已缓存 <strong>{{ avatarProgress.readyCount || 0 }}</strong><template v-if="avatarProgress.autoInitialCount"> (首字徽章 <strong>{{ avatarProgress.autoInitialCount }}</strong>)</template> / {{ avatarProgress.totalArtists || 0 }}</span><span>队列待处理 <strong>{{ avatarProgress.queuedArtists != null ? avatarProgress.queuedArtists : avatarProgress.queuedJobs || 0 }}</strong><template v-if="avatarProgress.queuedArtists != null"> 位歌手</template><small v-if="avatarProgress.queuedJobs && avatarProgress.queuedArtists != null && avatarProgress.queuedJobs !== avatarProgress.queuedArtists"> (作业数: {{ avatarProgress.queuedJobs }})</small></span><span v-if="avatarProgress.recropPendingCount > 0">人脸重裁待处理 <strong>{{ avatarProgress.recropPendingCount }}</strong></span><span>未命中/待复核 <strong>{{ avatarProgress.unresolvedCount || 0 }}</strong></span><span v-if="cacheUsageLabel">缓存占用 <strong>{{ cacheUsageLabel }}</strong><strong v-if="avatarProgress.cacheFull" class="avatar-cache-full">（已满）</strong></span><span v-if="avatarBlockedReason" class="avatar-error-note" :title="avatarBlockedReason">阻塞原因：{{ avatarBlockedReason }}</span><span v-else-if="latestAvatarError" class="avatar-error-note" :title="latestAvatarError">最近错误：{{ latestAvatarError }}</span></div>
 
     <section class="filter-panel">
       <label class="keyword-field"><span>歌手名称</span><input v-model.trim="filters.keyword" placeholder="搜索歌手" @keyup.enter="load({ resetPage: true })" /></label>
@@ -59,6 +59,27 @@ const pendingCount = computed(() => artists.value.filter(item => !item.reviewed)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const usableBatchCount = computed(() => batchRows.value.filter(row => row.gender !== '未知').length)
 const batchApplyCount = computed(() => batchRows.value.filter(row => row.apply && row.gender !== '未知').length)
+const formatBytesShort = (bytes) => {
+  const num = Number(bytes)
+  if (!Number.isFinite(num) || num < 0) return ''
+  if (num >= 1024 * 1024 * 1024) return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  return `${Math.round(num / (1024 * 1024))} MB`
+}
+
+const cacheUsageLabel = computed(() => {
+  const used = avatarProgress.value?.cacheUsedBytes
+  if (used == null) return ''
+  const limit = Number(avatarProgress.value?.cacheLimitBytes)
+  const usedText = formatBytesShort(used)
+  if (!Number.isFinite(limit) || limit <= 0) return `${usedText} / 不限`
+  return `${usedText} / ${formatBytesShort(limit)}`
+})
+
+const avatarBlockedReason = computed(() => {
+  const reason = avatarProgress.value?.blockedReason
+  return typeof reason === 'string' && reason.trim() ? reason.trim() : ''
+})
+
 const latestAvatarError = computed(() => {
   const err = avatarProgress.value?.recentErrors?.[0]
   return err ? `${err.artistKey} (${err.provider}): ${err.lastError}` : ''
@@ -125,7 +146,7 @@ async function refreshAvatarProgress(silent = false) {
   try {
     avatarProgress.value = await api.adminArtistAvatarProgress()
     avatarProgressState.value = 'ready'
-    if (!avatarPollDisposed && (avatarProgress.value?.pendingCount > 0 || avatarProgress.value?.queuedJobs > 0)) {
+    if (!avatarPollDisposed && (avatarProgress.value?.pendingCount > 0 || avatarProgress.value?.queuedJobs > 0 || avatarProgress.value?.recropPendingCount > 0)) {
       avatarPollTimer = setTimeout(() => {
         avatarPollTimer = null
         if (typeof document !== 'undefined' && document.hidden) {
@@ -302,7 +323,8 @@ onBeforeUnmount(() => {
 .avatar-backfill-status{margin:-8px 0 16px;padding:10px 14px;border:1px solid #bfdbfe;border-radius:6px;background:#eff6ff;color:#1d4ed8;font-size:13px}
 .avatar-progress-bar{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin:-4px 0 16px;padding:10px 16px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;color:#475569;font-size:13px}
 .avatar-progress-bar strong{color:#172033;font-size:13px}
-.avatar-error-note{max-width:420px;overflow:hidden;color:#b45309;text-overflow:ellipsis;white-space:nowrap}
+.avatar-cache-full{color:#b91c1c !important;margin-left:2px}
+.avatar-error-note{max-width:460px;overflow:hidden;color:#b45309;text-overflow:ellipsis;white-space:nowrap}
 .avatar-progress-error{justify-content:space-between;border-color:#f5c2c2;background:#fef2f2;color:#b42318}
 .row-actions{display:flex;align-items:center;gap:6px}
 .scrape-link{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:0 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#475569;font-size:12px;font-weight:600;cursor:pointer}

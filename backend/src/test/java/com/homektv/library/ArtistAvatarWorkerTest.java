@@ -35,13 +35,19 @@ import static org.mockito.Mockito.when;
 
 class ArtistAvatarWorkerTest {
 
+    private static AssetWriter readyAssetWriter() {
+        AssetWriter assets = org.mockito.Mockito.mock(AssetWriter.class);
+        when(assets.hasArtistCoverCapacity(org.mockito.ArgumentMatchers.anyLong())).thenReturn(true);
+        return assets;
+    }
+
     @Test
     void configurationRetryCanDiscoverAllUnresolvedProfilesWithinTheSafetyCap() {
         ArtistProfileService profiles = mock(ArtistProfileService.class);
         when(profiles.unresolvedAvatarKeys(10_000)).thenReturn(List.of("zhoujielun"));
         ArtistAvatarWorker worker = new ArtistAvatarWorker(
                 mock(JdbcTemplate.class), profiles, mock(MusicSourceConfigService.class),
-                mock(ExternalCoverService.class), mock(AssetWriter.class), List.of(), Runnable::run);
+                mock(ExternalCoverService.class), readyAssetWriter(), List.of(), Runnable::run);
 
         assertThat(worker.unresolvedKeys()).containsExactly("zhoujielun");
         verify(profiles).unresolvedAvatarKeys(10_000);
@@ -53,7 +59,7 @@ class ArtistAvatarWorkerTest {
         when(profiles.pendingAvatarKeys(10_000)).thenReturn(List.of("zhoujielun"));
         ArtistAvatarWorker worker = new ArtistAvatarWorker(
                 mock(JdbcTemplate.class), profiles, mock(MusicSourceConfigService.class),
-                mock(ExternalCoverService.class), mock(AssetWriter.class), List.of(), Runnable::run);
+                mock(ExternalCoverService.class), readyAssetWriter(), List.of(), Runnable::run);
 
         assertThat(worker.pendingKeys()).containsExactly("zhoujielun");
         verify(profiles).pendingAvatarKeys(10_000);
@@ -84,7 +90,7 @@ class ArtistAvatarWorkerTest {
                 });
 
         ArtistAvatarWorker worker = new ArtistAvatarWorker(
-                jdbc, profiles, config, covers, mock(AssetWriter.class), List.of(), Runnable::run);
+                jdbc, profiles, config, covers, readyAssetWriter(), List.of(), Runnable::run);
 
         worker.process();
 
@@ -98,7 +104,7 @@ class ArtistAvatarWorkerTest {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
         ArtistProfileService profiles = mock(ArtistProfileService.class);
         ExternalCoverService covers = mock(ExternalCoverService.class);
-        AssetWriter assets = mock(AssetWriter.class);
+        AssetWriter assets = readyAssetWriter();
         ResultSet row = mock(ResultSet.class);
         when(row.getLong("id")).thenReturn(7L);
         when(row.getString("artist_key")).thenReturn("zhoujielun");
@@ -133,7 +139,7 @@ class ArtistAvatarWorkerTest {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
         ArtistProfileService profiles = mock(ArtistProfileService.class);
         MusicSourceConfigService config = mock(MusicSourceConfigService.class);
-        AssetWriter assets = mock(AssetWriter.class);
+        AssetWriter assets = readyAssetWriter();
         ResultSet row = claimRow("zhoujielun", "QQ", "lease-token");
         when(profiles.find("zhoujielun")).thenReturn(Optional.of(new ArtistProfileService.Profile(
                 "zhoujielun", "周杰伦", "PERSON", "artist-covers/missing.jpg", "QQ", "1", "READY")));
@@ -155,7 +161,7 @@ class ArtistAvatarWorkerTest {
         ArtistProfileService profiles = mock(ArtistProfileService.class);
         MusicSourceConfigService config = mock(MusicSourceConfigService.class);
         ExternalCoverService covers = mock(ExternalCoverService.class);
-        AssetWriter assets = mock(AssetWriter.class);
+        AssetWriter assets = readyAssetWriter();
         ArtistMetadataProvider provider = mock(ArtistMetadataProvider.class);
         ResultSet row = claimRow("zhoujielun", "QQ", "lease-token");
         when(profiles.find("zhoujielun")).thenReturn(Optional.of(new ArtistProfileService.Profile(
@@ -186,7 +192,7 @@ class ArtistAvatarWorkerTest {
         ArtistProfileService profiles = mock(ArtistProfileService.class);
         MusicSourceConfigService config = mock(MusicSourceConfigService.class);
         ExternalCoverService covers = mock(ExternalCoverService.class);
-        AssetWriter assets = mock(AssetWriter.class);
+        AssetWriter assets = readyAssetWriter();
         ArtistMetadataProvider provider = mock(ArtistMetadataProvider.class);
         ResultSet row = claimRow("zhoujielun", "QQ", "lease-token");
         when(profiles.find("zhoujielun")).thenReturn(Optional.of(new ArtistProfileService.Profile(
@@ -224,7 +230,7 @@ class ArtistAvatarWorkerTest {
         when(jdbc.update(anyString(), any(Object[].class))).thenReturn(1);
 
         new ArtistAvatarWorker(jdbc, profiles, mock(MusicSourceConfigService.class),
-                mock(ExternalCoverService.class), mock(AssetWriter.class), List.of(), Runnable::run).process();
+                mock(ExternalCoverService.class), readyAssetWriter(), List.of(), Runnable::run).process();
 
         assertThat(claimCount).hasValue(102);
     }
@@ -241,7 +247,7 @@ class ArtistAvatarWorkerTest {
 
         ArtistAvatarWorker worker = new ArtistAvatarWorker(
                 jdbc, profiles, mock(MusicSourceConfigService.class), mock(ExternalCoverService.class),
-                mock(AssetWriter.class), List.of(), Runnable::run);
+                readyAssetWriter(), List.of(), Runnable::run);
 
         assertThatCode(worker::process).doesNotThrowAnyException();
         org.mockito.ArgumentCaptor<String> sql = org.mockito.ArgumentCaptor.forClass(String.class);
@@ -256,7 +262,7 @@ class ArtistAvatarWorkerTest {
         ArtistProfileService profiles = mock(ArtistProfileService.class);
         MusicSourceConfigService config = mock(MusicSourceConfigService.class);
         ExternalCoverService covers = mock(ExternalCoverService.class);
-        AssetWriter assets = mock(AssetWriter.class);
+        AssetWriter assets = readyAssetWriter();
         ArtistMetadataProvider provider = mock(ArtistMetadataProvider.class);
         ResultSet row = claimRow("zhoujielun", "QQ", "lease-token");
         when(profiles.find("zhoujielun")).thenReturn(Optional.of(new ArtistProfileService.Profile(
@@ -301,7 +307,7 @@ class ArtistAvatarWorkerTest {
         when(jdbc.update(anyString(), any(Object[].class))).thenReturn(1);
 
         new ArtistAvatarWorker(jdbc, profiles, config, mock(ExternalCoverService.class),
-                mock(AssetWriter.class), List.of(provider), Runnable::run).process();
+                readyAssetWriter(), List.of(provider), Runnable::run).process();
 
         org.mockito.ArgumentCaptor<String> sql = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(jdbc, org.mockito.Mockito.atLeastOnce()).update(sql.capture(), any(Object[].class));
@@ -400,7 +406,7 @@ class ArtistAvatarWorkerTest {
         stubOneClaimThenEmpty(jdbc, row);
 
         new ArtistAvatarWorker(jdbc, profiles, config, mock(ExternalCoverService.class),
-                mock(AssetWriter.class), List.of(provider), Runnable::run).process();
+                readyAssetWriter(), List.of(provider), Runnable::run).process();
 
         org.mockito.ArgumentCaptor<String> sql = org.mockito.ArgumentCaptor.forClass(String.class);
         org.mockito.ArgumentCaptor<Object[]> arguments = org.mockito.ArgumentCaptor.forClass(Object[].class);
@@ -415,7 +421,7 @@ class ArtistAvatarWorkerTest {
         ArtistProfileService profiles = mock(ArtistProfileService.class);
         MusicSourceConfigService config = mock(MusicSourceConfigService.class);
         ExternalCoverService covers = mock(ExternalCoverService.class);
-        AssetWriter assets = mock(AssetWriter.class);
+        AssetWriter assets = readyAssetWriter();
         com.homektv.musicsource.ArtistAvatarFallbackChain chain = mock(com.homektv.musicsource.ArtistAvatarFallbackChain.class);
         ResultSet row = claimRow("zhoujielun", "FALLBACK", "lease-token");
         when(profiles.find("zhoujielun")).thenReturn(Optional.of(new ArtistProfileService.Profile(
@@ -455,7 +461,7 @@ class ArtistAvatarWorkerTest {
                 .thenReturn(List.of());
 
         new ArtistAvatarWorker(jdbc, profiles, config, mock(ExternalCoverService.class),
-                mock(AssetWriter.class), List.of(), Runnable::run).process();
+                readyAssetWriter(), List.of(), Runnable::run).process();
 
         org.mockito.ArgumentCaptor<String> sql = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(jdbc).query(sql.capture(), org.mockito.ArgumentMatchers.<RowMapper<Object>>any(), any(Object[].class));
@@ -471,7 +477,7 @@ class ArtistAvatarWorkerTest {
         ArtistProfileService profiles = mock(ArtistProfileService.class);
         MusicSourceConfigService config = mock(MusicSourceConfigService.class);
         ExternalCoverService covers = mock(ExternalCoverService.class);
-        AssetWriter assets = mock(AssetWriter.class);
+        AssetWriter assets = readyAssetWriter();
         com.homektv.musicsource.ArtistAvatarFallbackChain chain = mock(com.homektv.musicsource.ArtistAvatarFallbackChain.class);
         ResultSet row = claimRow("jinxuannian", "FALLBACK", "lease-token");
         when(profiles.find("jinxuannian")).thenReturn(Optional.of(new ArtistProfileService.Profile(
@@ -503,7 +509,7 @@ class ArtistAvatarWorkerTest {
         ArtistProfileService profiles = mock(ArtistProfileService.class);
         MusicSourceConfigService config = mock(MusicSourceConfigService.class);
         ExternalCoverService covers = mock(ExternalCoverService.class);
-        AssetWriter assets = mock(AssetWriter.class);
+        AssetWriter assets = readyAssetWriter();
         ArtistMetadataProvider netease = mock(ArtistMetadataProvider.class);
         ArtistMetadataProvider kuwo = mock(ArtistMetadataProvider.class);
         com.homektv.musicsource.ProviderRequestRateLimiter limiter = mock(com.homektv.musicsource.ProviderRequestRateLimiter.class);
@@ -552,7 +558,7 @@ class ArtistAvatarWorkerTest {
         ArtistProfileService profiles = mock(ArtistProfileService.class);
         MusicSourceConfigService config = mock(MusicSourceConfigService.class);
         ExternalCoverService covers = mock(ExternalCoverService.class);
-        AssetWriter assets = mock(AssetWriter.class);
+        AssetWriter assets = readyAssetWriter();
         ArtistMetadataProvider netease = mock(ArtistMetadataProvider.class);
         ArtistMetadataProvider kuwo = mock(ArtistMetadataProvider.class);
         com.homektv.musicsource.ProviderRequestRateLimiter limiter = mock(com.homektv.musicsource.ProviderRequestRateLimiter.class);
@@ -596,7 +602,7 @@ class ArtistAvatarWorkerTest {
 
         ArtistAvatarWorker worker = new ArtistAvatarWorker(
                 jdbc, profiles, mock(MusicSourceConfigService.class),
-                mock(ExternalCoverService.class), mock(AssetWriter.class), List.of(), Runnable::run);
+                mock(ExternalCoverService.class), readyAssetWriter(), List.of(), Runnable::run);
 
         worker.recoverInterruptedJobsOnStartup();
 

@@ -119,7 +119,7 @@ public class LocalAvatarResolver {
                             }
                             ext = extractExtension(imagePath);
                             if (coverImageNormalizer != null) {
-                                bytes = coverImageNormalizer.normalize(bytes);
+                                bytes = coverImageNormalizer.normalizeAvatar(bytes);
                                 ext = "jpg";
                             }
                             coverCache.put(imagePath, new ProcessedCover(bytes, ext));
@@ -161,7 +161,7 @@ public class LocalAvatarResolver {
                     || !com.homektv.musicsource.AvatarImageQualityValidator.isUsableCachedAvatarFile(realPath)) {
                 continue;
             }
-            if (profileService.setAvatarReady(profile.artistKey(), "CACHED_RECOVERY", relPath)) {
+            if (profileService.setAvatarReady(profile.artistKey(), "CACHED_RECOVERY", relPath, 0)) {
                 reclaimed++;
             }
         }
@@ -209,7 +209,7 @@ public class LocalAvatarResolver {
             if (bytes == null) return false;
             String ext = extractExtension(imagePath);
             if (coverImageNormalizer != null) {
-                bytes = coverImageNormalizer.normalize(bytes);
+                bytes = coverImageNormalizer.normalizeAvatar(bytes);
                 ext = "jpg";
             }
             String relPath = assetWriter.writeArtistCover(profile.artistKey(), bytes, ext);

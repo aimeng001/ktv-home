@@ -18,7 +18,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class FlywayMigrationIntegrityTest {
 
     private static final Pattern MIGRATION_FILE_PATTERN = Pattern.compile("^V(\\d+)__(.+)\\.sql$");
-    private static final int CURRENT_LATEST_VERSION = 78;
+    private static final int CURRENT_LATEST_VERSION = 79;
 
     @Test
     void allMigrationVersionsFromOneToLatestArePresentAndContiguous() throws Exception {
@@ -172,6 +172,10 @@ class FlywayMigrationIntegrityTest {
         String v76Content = Files.readString(v76Path);
         assertThat(v76Content).contains(
                 "tried_providers", "'AUTO'", "'KUWO'", "'ITUNES'", "fallbackProviders");
+
+        Path v79Path = findMigrationPath(migrationDirectory, 79);
+        String v79Content = Files.readString(v79Path);
+        assertThat(v79Content).contains("avatar_crop_version", "idx_artist_profiles_avatar_recrop");
     }
 
     private Path findMigrationPath(Path migrationDirectory, int version) throws Exception {

@@ -29,4 +29,21 @@ class ArtworkDecoderTest {
         assertNull(result)
         assertEquals(0, decodeCalls)
     }
+
+    @Test
+    fun avatarSquareCropRectBiasesTowardTopForTallPortraits() {
+        val tallRect = ArtworkDecoder.avatarSquareCropRect(120, 200)
+        assertEquals(0, tallRect!![0])
+        assertEquals(14, tallRect[1]) // ((200 - 120) * 0.18f).toInt() == 14
+        assertEquals(120, tallRect[2])
+        assertEquals(120, tallRect[3])
+
+        val wideRect = ArtworkDecoder.avatarSquareCropRect(200, 120)
+        assertEquals(40, wideRect!![0])
+        assertEquals(0, wideRect[1])
+        assertEquals(120, wideRect[2])
+        assertEquals(120, wideRect[3])
+
+        assertNull(ArtworkDecoder.avatarSquareCropRect(256, 256))
+    }
 }

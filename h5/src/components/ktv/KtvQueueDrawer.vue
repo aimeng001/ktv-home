@@ -433,7 +433,7 @@ async function repeatSong(entry) {
   display: grid; place-items: center; font-size: 14px; font-weight: 800; color: #191304;
 }
 .q-avatar.now { width: 42px; height: 42px; font-size: 17px; }
-.q-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.q-avatar img { width: 100%; height: 100%; object-fit: cover; object-position: center 20%; }
 .now-actions {
   display: flex;
   gap: 6px;

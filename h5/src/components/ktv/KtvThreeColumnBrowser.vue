@@ -591,7 +591,27 @@ const SEARCH_DEBOUNCE_MS = 150
 const reqGate = createLatestRequest()
 const searchCache = createSearchCache({ maxEntries: 80, ttlMs: 45_000 })
 let debounceTimer = null
-let suppressKeywordWatch = false
+let suppressedKeywordValue = null
+let suppressedWordCountValue = null
+let savedArtistSearchContext = null
+
+function setKeywordSilently(nextKw) {
+  clearTimeout(debounceTimer)
+  const normalized = nextKw || ''
+  if (keyword.value !== normalized) {
+    suppressedKeywordValue = normalized
+    keyword.value = normalized
+  }
+  keyboardRef.value?.resetTransientState?.()
+}
+
+function setWordCountSilently(nextCount) {
+  const normalized = Number(nextCount) || 0
+  if (wordCount.value !== normalized) {
+    suppressedWordCountValue = normalized
+    wordCount.value = normalized
+  }
+}
 
 const showKeyboard = computed(() => !['featured', 'recent', 'favorites'].includes(activeTab.value))
 
@@ -652,14 +672,21 @@ const nextDisabled = computed(() => (
 
 function switchTab(nextTab) {
   if (activeTab.value === nextTab && !selectedArtist.value) return
+  const leavingArtistDetail = activeTab.value === 'singer' && Boolean(selectedArtist.value) && nextTab !== 'singer'
   activeTab.value = nextTab
   songPage.value = 0
   artistPage.value = 0
-  wordCount.value = 0
+  setWordCountSilently(0)
   approximateSearchPager.value = false
   searchHasMore.value = false
   loadError.value = ''
-  if (nextTab !== 'singer') selectedArtist.value = null
+  if (nextTab !== 'singer') {
+    selectedArtist.value = null
+    savedArtistSearchContext = null
+    if (leavingArtistDetail) {
+      setKeywordSilently('')
+    }
+  }
   if (nextTab === 'hot_new') songSort.value = 'hot'
   reloadActive()
 }
@@ -685,14 +712,31 @@ function setArtistLetter(l) {
 }
 
 function openArtist(artist) {
+  savedArtistSearchContext = {
+    keyword: keyword.value || '',
+    wordCount: wordCount.value || 0,
+    artistPage: artistPage.value || 0,
+  }
   selectedArtist.value = artist
   songPage.value = 0
+  setKeywordSilently('')
+  setWordCountSilently(0)
   loadSongsByBrowse()
 }
 
 function clearSelectedArtist() {
+  const saved = savedArtistSearchContext
+  savedArtistSearchContext = null
   selectedArtist.value = null
-  artistPage.value = 0
+  if (saved) {
+    artistPage.value = saved.artistPage || 0
+    setKeywordSilently(saved.keyword || '')
+    setWordCountSilently(saved.wordCount || 0)
+  } else {
+    artistPage.value = 0
+    setKeywordSilently('')
+    setWordCountSilently(0)
+  }
   loadArtistsOnly()
 }
 
@@ -1429,10 +1473,11 @@ function focusSearchKeyboard() {
   keyboardRef.value?.focusInput?.()
 }
 
-watch(keyword, () => {
-  if (suppressKeywordWatch) {
-    suppressKeywordWatch = false
-    return
+watch(keyword, (nextVal) => {
+  if (suppressedKeywordValue !== null) {
+    const expected = suppressedKeywordValue
+    suppressedKeywordValue = null
+    if (nextVal === expected) return
   }
   clearTimeout(debounceTimer)
   debounceTimer = setTimeout(() => {
@@ -1446,7 +1491,12 @@ watch(keyword, () => {
   }, SEARCH_DEBOUNCE_MS)
 })
 
-watch(wordCount, () => {
+watch(wordCount, (nextVal) => {
+  if (suppressedWordCountValue !== null) {
+    const expected = suppressedWordCountValue
+    suppressedWordCountValue = null
+    if (nextVal === expected) return
+  }
   songPage.value = 0
   loadSongsOnly()
 })
@@ -1468,10 +1518,10 @@ watch(
   ([tab, q, artist, lang, tag, vocalForm, playlistId]) => {
     const resolvedTab = (tab && CAPSULE_TABS.some(item => item.key === tab)) ? tab : activeTab.value
     const nextKw = q || ''
-    clearTimeout(debounceTimer)
-    if (keyword.value !== nextKw) suppressKeywordWatch = true
+    savedArtistSearchContext = null
     activeTab.value = resolvedTab
-    keyword.value = nextKw
+    setKeywordSilently(nextKw)
+    setWordCountSilently(0)
     selectedArtist.value = artist || null
     selectedLanguage.value = lang || ''
     selectedTag.value = tag || ''
@@ -1681,7 +1731,7 @@ defineExpose({ switchTab, focusSearchKeyboard })
   width: 44px; height: 44px; border-radius: 50%; overflow: hidden; flex: none;
   background: var(--gold); color: #191304; display: grid; place-items: center; font-weight: 800;
 }
-.artist-mini-av img { width: 100%; height: 100%; object-fit: cover; }
+.artist-mini-av img { width: 100%; height: 100%; object-fit: cover; object-position: center 20%; }
 .pl-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .pl-meta strong, .artist-banner strong { font-size: 17px; }
 .pl-meta small, .artist-banner small { font-size: 13px; color: var(--dim); }
@@ -1715,7 +1765,7 @@ defineExpose({ switchTab, focusSearchKeyboard })
   background: rgba(255, 255, 255, 0.1); display: grid; place-items: center;
   font-weight: 800; color: #dbeafe;
 }
-.card-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.card-thumb img { width: 100%; height: 100%; object-fit: cover; object-position: center 20%; }
 .card-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .card-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .card-title { font-size: 15px; font-weight: 700; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
@@ -1768,7 +1818,7 @@ defineExpose({ switchTab, focusSearchKeyboard })
   background: linear-gradient(135deg, rgba(255, 198, 75, 0.3), rgba(84, 214, 226, 0.2));
   display: grid; place-items: center; font-size: 24px; font-weight: 800; color: var(--gold2);
 }
-.avatar-circle img { width: 100%; height: 100%; object-fit: cover; }
+.avatar-circle img { width: 100%; height: 100%; object-fit: cover; object-position: center 20%; }
 .artist-card strong { font-size: 14px; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .artist-card small { font-size: 12px; color: var(--dim); }
 

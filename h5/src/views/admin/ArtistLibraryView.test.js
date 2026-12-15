@@ -782,6 +782,30 @@ describe('ArtistLibraryView', () => {
     expect(root.querySelector('.avatar-backfill-status').textContent).toContain('优先重刮任务')
   })
 
+  it('displays cache capacity, full blocker, and recrop pending count in progress bar', async () => {
+    apiMock.adminArtistAvatarProgress.mockResolvedValue({
+      totalArtists: 46994,
+      readyCount: 30390,
+      autoInitialCount: 198,
+      pendingCount: 16410,
+      unresolvedCount: 0,
+      queuedJobs: 16410,
+      queuedArtists: 16410,
+      recropPendingCount: 30000,
+      cacheUsedBytes: 1024 * 1024 * 1024,
+      cacheLimitBytes: 4 * 1024 * 1024 * 1024,
+      cacheFull: true,
+      blockedReason: '歌手头像缓存已达到容量上限，请调大 KTV_ARTIST_COVER_CACHE_MAX_MB 或清理空间',
+      recentErrors: [],
+    })
+    await mount()
+    const barText = root.querySelector('.avatar-progress-bar').textContent
+    expect(barText).toContain('人脸重裁待处理 30000')
+    expect(barText).toContain('缓存占用 1.00 GB / 4.00 GB')
+    expect(barText).toContain('（已满）')
+    expect(barText).toContain('阻塞原因：歌手头像缓存已达到容量上限')
+  })
+
   it('进度拉取失败时显示错误与重试', async () => {
     apiMock.adminArtistAvatarProgress.mockRejectedValue(new Error('progress down'))
     await mount()

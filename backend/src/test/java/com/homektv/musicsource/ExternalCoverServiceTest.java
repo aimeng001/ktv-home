@@ -45,7 +45,7 @@ class ExternalCoverServiceTest {
         when(response.body()).thenReturn(new ByteArrayInputStream(new byte[]{1}));
         when(client.send(any(HttpRequest.class), org.mockito.ArgumentMatchers
                 .<HttpResponse.BodyHandler<InputStream>>any())).thenReturn(response);
-        when(normalizer.normalize(any(byte[].class))).thenReturn(new byte[]{2});
+        when(normalizer.normalizeAvatar(any(byte[].class))).thenReturn(new byte[]{2});
         when(writer.writeArtistCover("artist-key", new byte[]{2}, "jpg"))
                 .thenReturn("artist-covers/avatar.jpg");
 

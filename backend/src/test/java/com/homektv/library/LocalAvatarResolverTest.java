@@ -295,7 +295,7 @@ class LocalAvatarResolverTest {
 
         byte[] normalizedImage = new byte[]{9, 8, 7};
         CoverImageNormalizer normalizer = mock(CoverImageNormalizer.class);
-        when(normalizer.normalize(any(byte[].class))).thenReturn(normalizedImage);
+        when(normalizer.normalizeAvatar(any(byte[].class))).thenReturn(normalizedImage);
 
         AssetWriter assetWriter = mock(AssetWriter.class);
         when(assetWriter.writeArtistCover(eq("wanglihong-custom"), any(byte[].class), eq("jpg")))
@@ -311,7 +311,7 @@ class LocalAvatarResolverTest {
 
         assertThat(resolver.resolveAllCandidates()).isEqualTo(1);
 
-        verify(normalizer).normalize(any(byte[].class));
+        verify(normalizer).normalizeAvatar(any(byte[].class));
         verify(assetWriter).writeArtistCover(eq("wanglihong-custom"), same(normalizedImage), eq("jpg"));
         verify(profileService).setAvatarReady(
                 "wanglihong-custom", "LOCAL_PACK", "artist-covers/wanglihong-custom.jpg");
@@ -498,7 +498,7 @@ class LocalAvatarResolverTest {
 
         byte[] normalized = new byte[]{9, 9, 9};
         CoverImageNormalizer normalizer = mock(CoverImageNormalizer.class);
-        when(normalizer.normalize(any(byte[].class))).thenReturn(normalized);
+        when(normalizer.normalizeAvatar(any(byte[].class))).thenReturn(normalized);
 
         AssetWriter assetWriter = mock(AssetWriter.class);
         when(assetWriter.writeArtistCover(any(), any(), any())).thenReturn("artist-covers/saved.jpg");
@@ -515,7 +515,7 @@ class LocalAvatarResolverTest {
         int matched = resolver.resolveAllCandidates();
         assertThat(matched).isEqualTo(2);
 
-        verify(normalizer, times(1)).normalize(any(byte[].class));
+        verify(normalizer, times(1)).normalizeAvatar(any(byte[].class));
         verify(assetWriter).writeArtistCover(eq("zhoujielun"), same(normalized), eq("jpg"));
         verify(assetWriter).writeArtistCover(eq("zhoujielun_wenlan"), same(normalized), eq("jpg"));
         verify(profileService).setAvatarReady("zhoujielun", "LOCAL_PACK", "artist-covers/saved.jpg");
@@ -573,7 +573,7 @@ class LocalAvatarResolverTest {
         props.setDataPath(tempDir.toString());
 
         CoverImageNormalizer normalizer = mock(CoverImageNormalizer.class);
-        when(normalizer.normalize(any(byte[].class))).thenReturn(new byte[]{9, 9, 9});
+        when(normalizer.normalizeAvatar(any(byte[].class))).thenReturn(new byte[]{9, 9, 9});
 
         AssetWriter assetWriter = mock(AssetWriter.class);
         when(assetWriter.writeArtistCover(any(), any(), any())).thenReturn("artist-covers/saved.jpg");
@@ -586,7 +586,7 @@ class LocalAvatarResolverTest {
 
         int matched = resolver.resolveAllCandidates();
         assertThat(matched).isEqualTo(distinctArtists + 1);
-        verify(normalizer, times(distinctArtists + 1)).normalize(any(byte[].class));
+        verify(normalizer, times(distinctArtists + 1)).normalizeAvatar(any(byte[].class));
     }
 
     @Test
@@ -628,12 +628,12 @@ class LocalAvatarResolverTest {
         when(profileService.unresolvedProfiles(50_000)).thenReturn(List.of(
                 new ArtistProfileService.Profile("zhoujielun", "周杰伦", "PERSON", null, null, null, "PENDING")
         ));
-        when(profileService.setAvatarReady("zhoujielun", "CACHED_RECOVERY", expectedRel)).thenReturn(true);
+        when(profileService.setAvatarReady("zhoujielun", "CACHED_RECOVERY", expectedRel, 0)).thenReturn(true);
 
         LocalAvatarResolver resolver = new LocalAvatarResolver(props, realWriter, profileService);
         int matched = resolver.resolveAllCandidates();
 
         assertThat(matched).isEqualTo(1);
-        verify(profileService).setAvatarReady("zhoujielun", "CACHED_RECOVERY", expectedRel);
+        verify(profileService).setAvatarReady("zhoujielun", "CACHED_RECOVERY", expectedRel, 0);
     }
 }

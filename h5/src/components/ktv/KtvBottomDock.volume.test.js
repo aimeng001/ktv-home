@@ -74,4 +74,26 @@ describe('KtvBottomDock 音量步长', () => {
     expect(bottomDockSource).toContain('min(calc(var(--dock-h) * 16 / 9), 26vw, 356px)')
     expect(bottomDockSource).toContain('width: min(192px, 56vw)')
   })
+
+  it('底部控台指针点击切歌后不粘滞焦点，且 hover 仅在精确指针设备上生效', async () => {
+    root = document.createElement('div')
+    document.body.appendChild(root)
+    app = createApp(KtvBottomDock)
+    app.use(pinia)
+    app.mount(root)
+    await nextTick()
+
+    const nextBtn = root.querySelector('button[aria-label="切歌"]')
+    expect(nextBtn).toBeTruthy()
+    nextBtn.focus()
+    expect(document.activeElement).toBe(nextBtn)
+
+    nextBtn.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    nextBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
+    await nextTick()
+    expect(document.activeElement).not.toBe(nextBtn)
+
+    expect(bottomDockSource).toContain('@media (hover: hover) and (pointer: fine)')
+    expect(bottomDockSource).toMatch(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)[\s\S]*\.dock-circle:not\(:disabled\):hover\s+\.dock-icon-ring/)
+  })
 })

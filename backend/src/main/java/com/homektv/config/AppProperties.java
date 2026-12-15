@@ -53,6 +53,9 @@ public class AppProperties {
     /** Prefer recognized four-part filename metadata over embedded tags. */
     private boolean structuredFilenameMetadataPreferred = false;
 
+    /** 歌手头像缓存与裁剪配置。Artist avatar cache and face-crop settings. */
+    private ArtistAvatar artistAvatar = new ArtistAvatar();
+
     public String getSourceLibraryPath() { return sourceLibraryPath; }
     public void setSourceLibraryPath(String sourceLibraryPath) { this.sourceLibraryPath = sourceLibraryPath; }
     public String getKtvLibraryPath() { return ktvLibraryPath; }
@@ -83,6 +86,33 @@ public class AppProperties {
     public boolean isStructuredFilenameMetadataPreferred() { return structuredFilenameMetadataPreferred; }
     public void setStructuredFilenameMetadataPreferred(boolean preferred) {
         this.structuredFilenameMetadataPreferred = preferred;
+    }
+    public ArtistAvatar getArtistAvatar() { return artistAvatar; }
+    public void setArtistAvatar(ArtistAvatar artistAvatar) {
+        this.artistAvatar = artistAvatar == null ? new ArtistAvatar() : artistAvatar;
+    }
+
+    public static class ArtistAvatar {
+        /** 歌手头像缓存上限（MB）；默认 4096 MB（4 GB），设为 0 表示不限总容量。 */
+        private long coverCacheMaxMb = 4_096L;
+        /** 是否开启历史既有缓存头像的后台低频人脸居中重整。 */
+        private boolean recropEnabled = true;
+        /** 单轮重整批大小。 */
+        private int recropBatchSize = 25;
+
+        public long getCoverCacheMaxMb() { return coverCacheMaxMb; }
+        public void setCoverCacheMaxMb(long coverCacheMaxMb) { this.coverCacheMaxMb = Math.max(0L, coverCacheMaxMb); }
+        public long getCoverCacheMaxBytes() {
+            if (coverCacheMaxMb <= 0L) return 0L;
+            long maxSafeMb = Long.MAX_VALUE / (1024L * 1024L);
+            return Math.min(coverCacheMaxMb, maxSafeMb) * 1024L * 1024L;
+        }
+        public boolean isRecropEnabled() { return recropEnabled; }
+        public void setRecropEnabled(boolean recropEnabled) { this.recropEnabled = recropEnabled; }
+        public int getRecropBatchSize() { return recropBatchSize; }
+        public void setRecropBatchSize(int recropBatchSize) {
+            this.recropBatchSize = Math.max(1, Math.min(recropBatchSize, 100));
+        }
     }
 
     public static class Scan {

@@ -75,7 +75,11 @@
 
     <!-- 全屏覆盖层：极简顶部在播跑马灯、双行歌词、IKTV 底部两行大控台（对标 view_ktv_fullscreen_playback_panel.xml） -->
     <template v-if="fullscreen">
-      <div class="fs-topbar" :class="{ hidden: !osdVisible }">
+      <div
+        ref="fsTopbarEl"
+        class="fs-topbar"
+        :class="{ hidden: !osdVisible }"
+      >
         <button type="button" class="fs-back-btn" @click.stop="$emit('open-browser')">
           <ArrowLeft :size="18" aria-hidden="true" />
           <span>返回点歌台</span>
@@ -102,6 +106,7 @@
 
       <!-- 全屏底部控台：第一行翡翠绿进度条 + 第二行 10 个大号白线图标 -->
       <div
+        ref="fsBottomPanelEl"
         class="fs-bottom-panel"
         :class="{ hidden: !osdVisible }"
         @click.stop="wakeOsd"
@@ -258,6 +263,7 @@ import { VOLUME_STEP } from './ktvControlSteps'
 import { createWebAudioChannelRouter } from '../../player/webAudioChannelRouter'
 import { useToast } from '../../composables/useToast'
 import { formatDurationMs, KTV_ASSETS } from './ktvCatalogPresets'
+import { blurActiveElementWithin, usePointerBlurContainer } from '../../utils/controlButtonFocus'
 import {
   rememberFailedThumbUrl,
   resolveSongThumbUrl,
@@ -286,6 +292,10 @@ const emit = defineEmits([
 const player = usePlayerStore()
 const { toast } = useToast()
 const videoEl = ref(null)
+const fsTopbarEl = ref(null)
+const fsBottomPanelEl = ref(null)
+usePointerBlurContainer(fsTopbarEl)
+usePointerBlurContainer(fsBottomPanelEl)
 const channelRouter = createWebAudioChannelRouter()
 
 const forceTranscodeFallback = ref(false)
@@ -901,6 +911,13 @@ watch(() => props.fullscreen, (isFull) => {
   }
 })
 
+watch([osdVisible, () => props.fullscreen], ([visible, isFull]) => {
+  if (!visible || !isFull) {
+    blurActiveElementWithin(fsTopbarEl.value)
+    blurActiveElementWithin(fsBottomPanelEl.value)
+  }
+})
+
 watch(() => player.vocalMode, () => {
   syncAudioRouter()
 })
@@ -1428,11 +1445,21 @@ defineExpose({ unlockAudio })
   font-weight: 600;
   transition: background-color 0.18s ease, border-color 0.18s ease;
 }
-.fs-back-btn:hover,
 .fs-back-btn:focus-visible {
   background: var(--iktv-blue);
   border-color: var(--iktv-blue);
   outline: none;
+}
+.fs-back-btn:active {
+  background: rgba(49, 130, 251, 0.35);
+  border-color: var(--iktv-blue);
+  transform: scale(0.97);
+}
+@media (hover: hover) and (pointer: fine) {
+  .fs-back-btn:hover {
+    background: var(--iktv-blue);
+    border-color: var(--iktv-blue);
+  }
 }
 .fs-topbar.hidden,
 .fs-bottom-panel.hidden {
@@ -1529,12 +1556,21 @@ defineExpose({ unlockAudio })
   place-items: center;
   transition: background-color 0.18s ease, box-shadow 0.18s ease;
 }
-.fs-seek-btn:hover .fs-seek-ring,
 .fs-seek-btn:focus-visible .fs-seek-ring {
   background: var(--iktv-blue);
   box-shadow: 0 0 14px var(--iktv-blue-glow);
 }
+.fs-seek-btn:active .fs-seek-ring {
+  background: rgba(49, 130, 251, 0.35);
+  transform: scale(0.95);
+}
 .fs-seek-btn:focus-visible { outline: none; }
+@media (hover: hover) and (pointer: fine) {
+  .fs-seek-btn:hover .fs-seek-ring {
+    background: var(--iktv-blue);
+    box-shadow: 0 0 14px var(--iktv-blue-glow);
+  }
+}
 .fs-seek-png {
   width: 28px;
   height: 28px;
@@ -1626,18 +1662,20 @@ defineExpose({ unlockAudio })
   background: var(--iktv-blue);
   box-shadow: 0 0 18px var(--iktv-blue-glow);
 }
-.fs-action-row:has(.fs-act:hover) .fs-play-act:not(:hover) .fs-act-icon,
-.fs-action-row:has(.fs-act:focus-visible) .fs-play-act:not(:focus-visible):not(:hover) .fs-act-icon {
+.fs-action-row:has(.fs-act:focus-visible) .fs-play-act:not(:focus-visible) .fs-act-icon {
   background: transparent;
   box-shadow: none;
 }
-.fs-act:hover .fs-act-icon,
 .fs-act:focus-visible .fs-act-icon {
   background: var(--iktv-blue);
   box-shadow: 0 0 18px var(--iktv-blue-glow);
   transform: scale(1.06);
 }
 .fs-act:focus-visible { outline: none; }
+.fs-act:not(:disabled):active .fs-act-icon {
+  background: rgba(49, 130, 251, 0.35);
+  transform: scale(0.95);
+}
 .fs-act.active:not(.fs-play-act) .fs-act-icon {
   border-color: rgba(49, 130, 251, 0.72);
   background: rgba(49, 130, 251, 0.22);
@@ -1646,10 +1684,21 @@ defineExpose({ unlockAudio })
   opacity: 0.42;
   cursor: not-allowed;
 }
-.fs-act:disabled:hover .fs-act-icon {
-  background: transparent;
-  box-shadow: none;
-  transform: none;
+@media (hover: hover) and (pointer: fine) {
+  .fs-action-row:has(.fs-act:hover) .fs-play-act:not(:hover) .fs-act-icon {
+    background: transparent;
+    box-shadow: none;
+  }
+  .fs-act:not(:disabled):hover .fs-act-icon {
+    background: var(--iktv-blue);
+    box-shadow: 0 0 18px var(--iktv-blue-glow);
+    transform: scale(1.06);
+  }
+  .fs-act:disabled:hover .fs-act-icon {
+    background: transparent;
+    box-shadow: none;
+    transform: none;
+  }
 }
 .fs-queue-badge {
   position: absolute;

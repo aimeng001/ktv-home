@@ -87,7 +87,7 @@ public class ArtistLibraryController {
         byte[] image = file.getBytes();
         if (coverImageNormalizer != null) {
             try {
-                image = coverImageNormalizer.normalize(image);
+                image = coverImageNormalizer.normalizeAvatar(image);
             } catch (ApiException failure) {
                 throw new ApiException("INVALID_IMAGE", "头像图片无法识别或尺寸过大");
             }

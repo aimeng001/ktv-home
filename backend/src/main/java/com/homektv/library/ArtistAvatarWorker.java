@@ -60,6 +60,8 @@ public class ArtistAvatarWorker {
     private static final int MAX_BATCH = 100;
     private static final int MAX_ENQUEUE_KEYS = 10_000;
     private static final int MAX_ATTEMPTS = 8;
+    static final long ARTIST_COVER_PREFLIGHT_BYTES = 1L * 1024 * 1024;
+    static final String CAPACITY_FULL_MESSAGE = "歌手头像缓存已达到容量上限，请调大 KTV_ARTIST_COVER_CACHE_MAX_MB 或清理空间";
 
     private final JdbcTemplate jdbc;
     private final ArtistProfileService profiles;
@@ -185,10 +187,10 @@ public class ArtistAvatarWorker {
     }
 
     public void trigger() {
-        if (shuttingDown) return;
+        if (shuttingDown || !hasCoverCapacityPreflight()) return;
         int target = targetConcurrency();
         for (int attempt = 0; attempt < target; attempt++) {
-            if (shuttingDown) break;
+            if (shuttingDown || !hasCoverCapacityPreflight()) break;
             int current = activeWorkers.get();
             if (current >= target) break;
             if (!activeWorkers.compareAndSet(current, current + 1)) continue;
@@ -210,6 +212,10 @@ public class ArtistAvatarWorker {
         runWorkerSlot(new AtomicBoolean());
     }
 
+    private boolean hasCoverCapacityPreflight() {
+        return assets == null || assets.hasArtistCoverCapacity(ARTIST_COVER_PREFLIGHT_BYTES);
+    }
+
     private void runWorkerSlot(AtomicBoolean queueDrained) {
         boolean fullBatch = false;
         Thread currentThread = Thread.currentThread();
@@ -220,6 +226,10 @@ public class ArtistAvatarWorker {
             int batchLimit = busy ? 1 : MAX_BATCH;
             int processed = 0;
             while (processed < batchLimit && !shuttingDown && !Thread.currentThread().isInterrupted()) {
+                if (!hasCoverCapacityPreflight()) {
+                    queueDrained.set(true);
+                    return;
+                }
                 Job job = claimNext();
                 if (job == null) {
                     queueDrained.set(true);
@@ -298,6 +308,10 @@ public class ArtistAvatarWorker {
             defer(job, "音乐元数据服务未启用", Instant.now().plus(Duration.ofMinutes(10)));
             return;
         }
+        if (!hasCoverCapacityPreflight()) {
+            defer(job, CAPACITY_FULL_MESSAGE, Instant.now().plus(Duration.ofMinutes(30)));
+            return;
+        }
         Duration timeout = Duration.ofSeconds(Math.max(4, config.timeoutSeconds()));
 
         if ("AUTO".equalsIgnoreCase(job.providerCode())) {
@@ -365,9 +379,9 @@ public class ArtistAvatarWorker {
                     continue;
                 }
                 if (!renewLease(job)) return;
-                if (!assets.hasArtistCoverCapacity(5L * 1024 * 1024)) {
+                if (!hasCoverCapacityPreflight()) {
                     if (triedChanged) persistTriedProviders(job, tried);
-                    defer(job, "歌手头像缓存已达到容量上限，等待孤儿清理", Instant.now().plus(Duration.ofMinutes(10)));
+                    defer(job, CAPACITY_FULL_MESSAGE, Instant.now().plus(Duration.ofMinutes(30)));
                     return;
                 }
                 downloadedPath = coverService.downloadArtistAvatar(provider, match.avatarUrl(),
@@ -509,8 +523,8 @@ public class ArtistAvatarWorker {
                 return;
             }
             if (!renewLease(job)) return;
-            if (!assets.hasArtistCoverCapacity(5L * 1024 * 1024)) {
-                defer(job, "歌手头像缓存已达到容量上限，等待孤儿清理", Instant.now().plus(Duration.ofMinutes(10)));
+            if (!hasCoverCapacityPreflight()) {
+                defer(job, CAPACITY_FULL_MESSAGE, Instant.now().plus(Duration.ofMinutes(30)));
                 return;
             }
             downloadedPath = coverService.downloadArtistAvatar(jobProvider, candidate.avatarUrl(),
@@ -574,8 +588,8 @@ public class ArtistAvatarWorker {
                 return;
             }
             if (!renewLease(job)) return;
-            if (!assets.hasArtistCoverCapacity(5L * 1024 * 1024)) {
-                defer(job, "歌手头像缓存已达到容量上限，等待孤儿清理", Instant.now().plus(Duration.ofMinutes(10)));
+            if (!hasCoverCapacityPreflight()) {
+                defer(job, CAPACITY_FULL_MESSAGE, Instant.now().plus(Duration.ofMinutes(30)));
                 return;
             }
             String acceptedHost = null;
