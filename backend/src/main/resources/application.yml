@@ -69,6 +69,7 @@ app:
     cover-cache-max-mb: ${KTV_ARTIST_COVER_CACHE_MAX_MB:4096}
     recrop-enabled: ${KTV_ARTIST_AVATAR_RECROP_ENABLED:true}
     recrop-batch-size: ${KTV_ARTIST_AVATAR_RECROP_BATCH_SIZE:25}
+    recrop-interval-ms: ${KTV_ARTIST_AVATAR_RECROP_INTERVAL_MS:5000}
     fallback-enabled: ${KTV_ARTIST_AVATAR_FALLBACK_ENABLED:true}
     fallback-daily-limit: ${KTV_ARTIST_AVATAR_FALLBACK_DAILY_LIMIT:2000}
   scan:

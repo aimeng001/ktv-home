@@ -81,7 +81,9 @@ public class MusicSourceController {
         if (rateLimiter != null) {
             rateLimiter.resetCooldowns();
         }
-        return Map.of("results", searchService.test(providers), "providerStatus", configService.states());
+        var results = searchService.test(providers);
+        avatarJobs.wakeDeferredJobs();
+        return Map.of("results", results, "providerStatus", configService.states());
     }
 
     @PostMapping("/music-sources/test-fallback")
@@ -98,6 +100,7 @@ public class MusicSourceController {
         if (fallbackChain != null) {
             fallbackChain.resetCircuitBreakers();
         }
+        avatarJobs.wakeDeferredJobs();
         avatarJobs.enqueueUnresolvedProfilesAsync();
         return Map.of(
                 "success", true,

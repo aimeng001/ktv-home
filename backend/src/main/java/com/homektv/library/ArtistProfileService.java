@@ -35,6 +35,9 @@ public class ArtistProfileService {
     private final JdbcTemplate jdbc;
     private final ArtistDirectoryProjectionService directoryProjection;
     private volatile AssetWriter assetWriter;
+    private volatile com.homektv.musicsource.MusicSourceConfigService musicSourceConfigService;
+    private volatile com.homektv.musicsource.ProviderRequestRateLimiter rateLimiter;
+    private volatile com.homektv.musicsource.ArtistAvatarFallbackChain fallbackChain;
     private final Map<String, CachedAvatarKey> avatarKeyCache = Collections.synchronizedMap(
             new LinkedHashMap<>(256, 0.75f, true) {
                 @Override
@@ -56,6 +59,15 @@ public class ArtistProfileService {
     @Autowired(required = false)
     void setAssetWriter(AssetWriter assetWriter) {
         this.assetWriter = assetWriter;
+    }
+
+    @Autowired(required = false)
+    void setMusicSourceDependencies(com.homektv.musicsource.MusicSourceConfigService musicSourceConfigService,
+                                    com.homektv.musicsource.ProviderRequestRateLimiter rateLimiter,
+                                    com.homektv.musicsource.ArtistAvatarFallbackChain fallbackChain) {
+        this.musicSourceConfigService = musicSourceConfigService;
+        this.rateLimiter = rateLimiter;
+        this.fallbackChain = fallbackChain;
     }
 
     /** Creates missing profiles only; reviewed metadata is never overwritten by a scan. */
@@ -666,17 +678,55 @@ public class ArtistProfileService {
             }
         }
         if (!out.containsKey("blockedReason")) {
-            @SuppressWarnings("unchecked")
-            List<Map<String, Object>> errs = (List<Map<String, Object>>) out.getOrDefault("recentErrors", List.of());
             long queued = ((Number) out.getOrDefault("queuedArtists", 0L)).longValue();
-            if (queued > 0 && !errs.isEmpty()) {
-                Object msg = errs.get(0).get("lastError");
-                if (msg != null && !String.valueOf(msg).isBlank()) {
-                    out.put("blockedReason", String.valueOf(msg));
+            if (queued > 0) {
+                String liveBlock = resolveLiveAvatarBlocker();
+                if (liveBlock != null) {
+                    out.put("blockedReason", liveBlock);
                 }
             }
         }
         return out;
+    }
+
+    private String resolveLiveAvatarBlocker() {
+        if (musicSourceConfigService == null) {
+            return null;
+        }
+        com.homektv.musicsource.MusicSourceConfig config;
+        try {
+            config = musicSourceConfigService.getConfig();
+        } catch (RuntimeException failure) {
+            return null;
+        }
+        if (config == null) {
+            return null;
+        }
+        if (!config.enabled()) {
+            return "音乐元数据服务未启用，无法在线刮削头像";
+        }
+        var providers = config.providers();
+        if (providers == null || providers.isEmpty()) {
+            if (fallbackChain != null && !fallbackChain.hasRunnableBudget()) {
+                return "未启用在线音乐平台，且兜底图源不可用或今日配额已满";
+            }
+            return null;
+        }
+        if (rateLimiter != null) {
+            var snapshots = rateLimiter.snapshotStates();
+            boolean anyPrimaryAvailable = false;
+            for (var provider : providers) {
+                var snapshot = snapshots.get(provider);
+                if (snapshot == null || snapshot.availableNow()) {
+                    anyPrimaryAvailable = true;
+                    break;
+                }
+            }
+            if (!anyPrimaryAvailable) {
+                return "所有已启用的音乐平台均处于冷却或限额状态，等待恢复或可重置冷却";
+            }
+        }
+        return null;
     }
 
     /** Profiles that may be retried after an explicit provider configuration change. */

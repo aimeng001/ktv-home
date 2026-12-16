@@ -614,4 +614,78 @@ class ArtistAvatarWorkerTest {
                 .contains("WHERE status='PROCESSING'");
         verify(jdbc).query(anyString(), org.mockito.ArgumentMatchers.<RowMapper<Object>>any(), any(Object[].class));
     }
+
+    @Test
+    void preflightSkipsClaimingWhenAllEnabledPrimaryProvidersAreCoolingDown() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        ArtistProfileService profiles = mock(ArtistProfileService.class);
+        MusicSourceConfigService config = mock(MusicSourceConfigService.class);
+        ArtistMetadataProvider qq = mock(ArtistMetadataProvider.class);
+        when(qq.provider()).thenReturn(MusicProvider.QQ);
+        when(config.getConfig()).thenReturn(new MusicSourceConfig(
+                true, Set.of(MusicProvider.QQ), 20, 5, 6, 1, 2500, 0.95));
+        com.homektv.musicsource.ProviderRequestRateLimiter limiter = mock(com.homektv.musicsource.ProviderRequestRateLimiter.class);
+        Instant cooldownUntil = Instant.now().plusSeconds(1800);
+        when(limiter.snapshotStates()).thenReturn(Map.of(
+                MusicProvider.QQ, new com.homektv.musicsource.ProviderRequestRateLimiter.RateSnapshot(
+                        false, cooldownUntil, cooldownUntil)));
+
+        ArtistAvatarWorker worker = new ArtistAvatarWorker(
+                jdbc, profiles, config, mock(ExternalCoverService.class),
+                readyAssetWriter(), List.of(qq), Runnable::run);
+        worker.setRateLimiter(limiter);
+        worker.process();
+
+        verify(jdbc, org.mockito.Mockito.never()).query(
+                anyString(), org.mockito.ArgumentMatchers.<RowMapper<Object>>any(), any(Object[].class));
+        verify(jdbc, org.mockito.Mockito.never()).update(anyString(), any(Object[].class));
+    }
+
+    @Test
+    void autoJobProceedsToRunnableFallbackWhenHealthyProvidersMissAndRemainingProviderCoolsDown() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        ArtistProfileService profiles = mock(ArtistProfileService.class);
+        MusicSourceConfigService config = mock(MusicSourceConfigService.class);
+        ExternalCoverService covers = mock(ExternalCoverService.class);
+        AssetWriter assets = readyAssetWriter();
+        ArtistMetadataProvider qq = mock(ArtistMetadataProvider.class);
+        ArtistMetadataProvider itunes = mock(ArtistMetadataProvider.class);
+        com.homektv.musicsource.ProviderRequestRateLimiter limiter = mock(com.homektv.musicsource.ProviderRequestRateLimiter.class);
+        com.homektv.musicsource.ArtistAvatarFallbackChain chain = mock(com.homektv.musicsource.ArtistAvatarFallbackChain.class);
+
+        ResultSet row = claimRow("niche", "AUTO", "lease-token");
+        when(profiles.find("niche")).thenReturn(Optional.of(new ArtistProfileService.Profile(
+                "niche", "冷门歌手", "PERSON", null, null, null, "PENDING")));
+        when(config.getConfig()).thenReturn(new MusicSourceConfig(
+                true, Set.of(MusicProvider.QQ, MusicProvider.ITUNES),
+                20, 5, 6, 1, 2500, 0.95));
+        Instant futureCooldown = Instant.now().plusSeconds(1800);
+        when(limiter.snapshotStates()).thenReturn(Map.of(
+                MusicProvider.QQ, new com.homektv.musicsource.ProviderRequestRateLimiter.RateSnapshot(
+                        true, Instant.now().minusSeconds(5), null),
+                MusicProvider.ITUNES, new com.homektv.musicsource.ProviderRequestRateLimiter.RateSnapshot(
+                        false, futureCooldown, futureCooldown)));
+        when(qq.provider()).thenReturn(MusicProvider.QQ);
+        when(itunes.provider()).thenReturn(MusicProvider.ITUNES);
+        when(qq.search(eq("冷门歌手"), eq(5), any())).thenReturn(List.of());
+        when(chain.isEnabled()).thenReturn(true);
+        when(chain.hasRunnableBudget()).thenReturn(true);
+        when(chain.findCandidateUrls(eq("冷门歌手"), any())).thenReturn(List.of("https://bkimg.cdn.bcebos.com/niche.jpg"));
+        when(covers.downloadFallbackArtistAvatar(eq("https://bkimg.cdn.bcebos.com/niche.jpg"),
+                eq("niche:lease-token"), any())).thenReturn("artist-covers/niche.jpg");
+        when(profiles.markAvatarReadyIfClaimed("niche", "WEB_FALLBACK", "bkimg.cdn.bcebos.com",
+                "artist-covers/niche.jpg", 1L, "lease-token")).thenReturn(true);
+        stubOneClaimThenEmpty(jdbc, row);
+        when(jdbc.update(anyString(), any(Object[].class))).thenReturn(1);
+
+        ArtistAvatarWorker worker = new ArtistAvatarWorker(
+                jdbc, profiles, config, covers, assets, List.of(qq, itunes), Runnable::run);
+        worker.setRateLimiter(limiter);
+        worker.setFallbackChain(chain);
+        worker.process();
+
+        verify(chain).findCandidateUrls(eq("冷门歌手"), any());
+        verify(profiles).markAvatarReadyIfClaimed("niche", "WEB_FALLBACK", "bkimg.cdn.bcebos.com",
+                "artist-covers/niche.jpg", 1L, "lease-token");
+    }
 }

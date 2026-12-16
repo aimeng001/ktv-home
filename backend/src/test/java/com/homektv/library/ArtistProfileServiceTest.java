@@ -547,6 +547,44 @@ class ArtistProfileServiceTest {
         assertThat(resolved).containsEntry("周杰伦", "/api/artists/avatar?key=%E5%91%A8%E6%9D%B0%E4%BC%A6");
     }
 
+    @Test
+    void avatarProgressSummaryOnlyReportsBlockedReasonWhenAllEnabledProvidersAreUnavailable() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.queryForObject(org.mockito.ArgumentMatchers.contains("COUNT(DISTINCT artist_key)"), eq(Long.class)))
+                .thenReturn(15_194L);
+        when(jdbc.query(org.mockito.ArgumentMatchers.contains("job.last_error"), any(RowMapper.class)))
+                .thenReturn(List.of(Map.of("artistKey", "a", "provider", "AUTO", "lastError", "音乐平台处于冷却或限额状态")));
+
+        var configService = mock(com.homektv.musicsource.MusicSourceConfigService.class);
+        when(configService.getConfig()).thenReturn(new com.homektv.musicsource.MusicSourceConfig(
+                true, java.util.Set.of(com.homektv.musicsource.MusicProvider.QQ, com.homektv.musicsource.MusicProvider.ITUNES),
+                20, 5, 6, 1, 2500, 0.95));
+        var rateLimiter = mock(com.homektv.musicsource.ProviderRequestRateLimiter.class);
+        java.time.Instant future = java.time.Instant.now().plusSeconds(900);
+        // Only ITUNES is cooling down while QQ is still runnable -> no false global blockedReason.
+        when(rateLimiter.snapshotStates()).thenReturn(Map.of(
+                com.homektv.musicsource.MusicProvider.QQ,
+                new com.homektv.musicsource.ProviderRequestRateLimiter.RateSnapshot(true, java.time.Instant.now(), null),
+                com.homektv.musicsource.MusicProvider.ITUNES,
+                new com.homektv.musicsource.ProviderRequestRateLimiter.RateSnapshot(false, future, future)));
+
+        ArtistProfileService service = new ArtistProfileService(jdbc);
+        service.setMusicSourceDependencies(configService, rateLimiter, null);
+
+        Map<String, Object> partialSummary = service.avatarProgressSummary();
+        assertThat(partialSummary).doesNotContainKey("blockedReason");
+        assertThat(partialSummary.get("recentErrors")).asList().hasSize(1);
+
+        // Both QQ and ITUNES are blocked -> real global blockedReason is reported.
+        when(rateLimiter.snapshotStates()).thenReturn(Map.of(
+                com.homektv.musicsource.MusicProvider.QQ,
+                new com.homektv.musicsource.ProviderRequestRateLimiter.RateSnapshot(false, future, future),
+                com.homektv.musicsource.MusicProvider.ITUNES,
+                new com.homektv.musicsource.ProviderRequestRateLimiter.RateSnapshot(false, future, future)));
+        Map<String, Object> blockedSummary = service.avatarProgressSummary();
+        assertThat(String.valueOf(blockedSummary.get("blockedReason"))).contains("冷却或限额");
+    }
+
     private static ResultSet profileRow() throws Exception {
         ResultSet row = mock(ResultSet.class);
         when(row.getString("artist_key")).thenReturn("zhoujielun");

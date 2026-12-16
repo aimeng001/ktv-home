@@ -127,6 +127,11 @@ public class ArtistAvatarFallbackChain {
         return false;
     }
 
+    /** Returns true when at least one fallback source has no open circuit breaker and daily quota remains. */
+    public boolean hasRunnableBudget() {
+        return isEnabled() && hasAvailableProvider() && dailyCount() < effectiveDailyLimit();
+    }
+
     public void resetCircuitBreakers() {
         for (FallbackRuntimeState state : states.values()) {
             state.resetCircuit();

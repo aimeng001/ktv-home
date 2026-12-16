@@ -12,6 +12,8 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -29,6 +31,7 @@ public class ArtistAvatarRecropWorker {
     private final AssetWriter assets;
     private final CoverImageNormalizer normalizer;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final Set<String> unreadableKeysInSession = ConcurrentHashMap.newKeySet();
     private volatile PlaybackPressureMonitor playbackPressureMonitor;
     private volatile boolean shuttingDown = false;
 
@@ -53,7 +56,7 @@ public class ArtistAvatarRecropWorker {
     }
 
     @Scheduled(
-            fixedDelayString = "${app.artist-avatar.recrop-interval-ms:15000}",
+            fixedDelayString = "${app.artist-avatar.recrop-interval-ms:5000}",
             initialDelayString = "${app.artist-avatar.recrop-initial-delay-ms:20000}"
     )
     void scheduledRecrop() {
@@ -73,17 +76,29 @@ public class ArtistAvatarRecropWorker {
         }
         try {
             int batchSize = props.getArtistAvatar().getRecropBatchSize();
-            List<ArtistProfileService.Profile> candidates = profiles.findPendingRecropProfiles(batchSize, CURRENT_CROP_VERSION);
+            int fetchLimit = unreadableKeysInSession.isEmpty()
+                    ? batchSize
+                    : Math.min(200, batchSize + unreadableKeysInSession.size());
+            List<ArtistProfileService.Profile> candidates = profiles.findPendingRecropProfiles(fetchLimit, CURRENT_CROP_VERSION);
             if (candidates == null || candidates.isEmpty()) {
                 return 0;
             }
             int updatedCount = 0;
+            int attemptedCount = 0;
             for (ArtistProfileService.Profile profile : candidates) {
                 if (shuttingDown || Thread.currentThread().isInterrupted() || isPlaybackBusy()) {
                     break;
                 }
+                if (profile != null && profile.artistKey() != null
+                        && unreadableKeysInSession.contains(profile.artistKey())) {
+                    continue;
+                }
                 if (recropOne(profile)) {
                     updatedCount++;
+                }
+                attemptedCount++;
+                if (attemptedCount >= batchSize) {
+                    break;
                 }
             }
             if (updatedCount > 0) {
@@ -105,8 +120,12 @@ public class ArtistAvatarRecropWorker {
         String oldPath = profile.avatarPath();
         byte[] raw = assets.readReadableCacheBytes(oldPath).orElse(null);
         if (raw == null || raw.length == 0) {
+            if (unreadableKeysInSession.size() < 2000) {
+                unreadableKeysInSession.add(profile.artistKey());
+            }
             return false;
         }
+        unreadableKeysInSession.remove(profile.artistKey());
         byte[] cropped;
         try {
             cropped = normalizer.normalizeAvatar(raw);

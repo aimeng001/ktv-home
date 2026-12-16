@@ -187,10 +187,10 @@ public class ArtistAvatarWorker {
     }
 
     public void trigger() {
-        if (shuttingDown || !hasCoverCapacityPreflight()) return;
+        if (shuttingDown || !hasCoverCapacityPreflight() || !hasRunnableSourcePreflight()) return;
         int target = targetConcurrency();
         for (int attempt = 0; attempt < target; attempt++) {
-            if (shuttingDown || !hasCoverCapacityPreflight()) break;
+            if (shuttingDown || !hasCoverCapacityPreflight() || !hasRunnableSourcePreflight()) break;
             int current = activeWorkers.get();
             if (current >= target) break;
             if (!activeWorkers.compareAndSet(current, current + 1)) continue;
@@ -216,6 +216,42 @@ public class ArtistAvatarWorker {
         return assets == null || assets.hasArtistCoverCapacity(ARTIST_COVER_PREFLIGHT_BYTES);
     }
 
+    /**
+     * Avoids claiming and deferring thousands of pending jobs for hours when every
+     * configured primary provider is temporarily cooling down or out of daily quota.
+     */
+    private boolean hasRunnableSourcePreflight() {
+        if (rateLimiter == null || configService == null) {
+            return true;
+        }
+        MusicSourceConfig config;
+        try {
+            config = configService.getConfig();
+        } catch (RuntimeException failure) {
+            return true;
+        }
+        if (config == null) {
+            return true;
+        }
+        if (!config.enabled()) {
+            return false;
+        }
+        List<MusicProvider> enabledPrimary = orderedEnabledProviders(config).stream()
+                .filter(providers::containsKey)
+                .toList();
+        if (!enabledPrimary.isEmpty()) {
+            Map<MusicProvider, ProviderRequestRateLimiter.RateSnapshot> snapshots = rateLimiter.snapshotStates();
+            for (MusicProvider candidate : enabledPrimary) {
+                ProviderRequestRateLimiter.RateSnapshot snapshot = snapshots.get(candidate);
+                if (snapshot == null || snapshot.availableNow()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return fallbackChain != null && fallbackChain.hasRunnableBudget();
+    }
+
     private void runWorkerSlot(AtomicBoolean queueDrained) {
         boolean fullBatch = false;
         Thread currentThread = Thread.currentThread();
@@ -226,7 +262,7 @@ public class ArtistAvatarWorker {
             int batchLimit = busy ? 1 : MAX_BATCH;
             int processed = 0;
             while (processed < batchLimit && !shuttingDown && !Thread.currentThread().isInterrupted()) {
-                if (!hasCoverCapacityPreflight()) {
+                if (!hasCoverCapacityPreflight() || !hasRunnableSourcePreflight()) {
                     queueDrained.set(true);
                     return;
                 }
@@ -437,8 +473,21 @@ public class ArtistAvatarWorker {
             defer(job, "服务关闭中，任务已释放待续跑", Instant.now());
             return;
         }
+        boolean canBypassCooledProvidersToFallback = !rateLimitedInRun.isEmpty()
+                && transientFailedInRun.isEmpty()
+                && !tried.isEmpty()
+                && fallbackChain != null
+                && fallbackChain.hasRunnableBudget();
+        if (canBypassCooledProvidersToFallback) {
+            processFallback(job, profile, timeout, true);
+            return;
+        }
         if (!rateLimitedInRun.isEmpty() || !transientFailedInRun.isEmpty()) {
+            Instant cappedMax = Instant.now().plus(Duration.ofMinutes(30));
             Instant retryAt = earliestRetryAt != null ? earliestRetryAt : Instant.now().plus(Duration.ofMinutes(5));
+            if (retryAt.isAfter(cappedMax)) {
+                retryAt = cappedMax;
+            }
             if (!transientFailedInRun.isEmpty()) {
                 deferRetry(job, lastError != null ? lastError : "歌手头像平台暂时不可用", retryAt);
             } else {

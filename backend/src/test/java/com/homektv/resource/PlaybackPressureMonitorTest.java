@@ -4,8 +4,14 @@ import com.homektv.domain.PlayerState;
 import com.homektv.repo.PlayerStateRepository;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -96,5 +102,39 @@ class PlaybackPressureMonitorTest {
 
         assertThat(monitor.isPlaybackBusy()).isFalse();
         assertThat(laterListenerCalls).hasValue(1);
+    }
+
+    @Test
+    void queuedPauseBecomesIdleAfterGraceWindowOrWhenPersistedPauseIsStale() {
+        PlayerStateRepository repository = mock(PlayerStateRepository.class, CALLS_REAL_METHODS);
+        PlayerState state = mock(PlayerState.class);
+        when(state.getState()).thenReturn("paused");
+        when(state.getCurrentQueueId()).thenReturn(21L);
+        when(repository.findById(PlayerState.SINGLETON_ID)).thenReturn(Optional.of(state));
+
+        AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-12-16T02:00:00Z"));
+        Clock mutableClock = new Clock() {
+            @Override public ZoneOffset getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(java.time.ZoneId zone) { return this; }
+            @Override public Instant instant() { return now.get(); }
+        };
+
+        PlaybackPressureMonitor monitor = new PlaybackPressureMonitor(repository, mutableClock, Duration.ofSeconds(60));
+        monitor.refresh();
+        assertThat(monitor.isPlaybackBusy()).isTrue();
+
+        now.set(now.get().plusSeconds(59));
+        monitor.refresh();
+        assertThat(monitor.isPlaybackBusy()).isTrue();
+
+        now.set(now.get().plusSeconds(2));
+        monitor.refresh();
+        assertThat(monitor.isPlaybackBusy()).isFalse();
+
+        // Stale persisted pause (e.g. watchdog auto-paused hours before restart) starts non-busy immediately.
+        when(state.getUpdatedAt()).thenReturn(OffsetDateTime.ofInstant(now.get().minusSeconds(120), ZoneOffset.UTC));
+        PlaybackPressureMonitor restarted = new PlaybackPressureMonitor(repository, mutableClock, Duration.ofSeconds(60));
+        restarted.initialize();
+        assertThat(restarted.isPlaybackBusy()).isFalse();
     }
 }

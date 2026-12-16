@@ -12,6 +12,9 @@ import org.springframework.transaction.event.TransactionalEventListener;
 
 import com.homektv.common.PlaybackStateChangedEvent;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -21,14 +24,28 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Component
 public final class PlaybackPressureMonitor {
     private static final Logger log = LoggerFactory.getLogger(PlaybackPressureMonitor.class);
+    static final Duration DEFAULT_PAUSED_BUSY_GRACE = Duration.ofSeconds(60);
 
     private final PlayerStateRepository playerStateRepository;
+    private final Clock clock;
+    private final Duration pausedBusyGrace;
+    private final Object pauseLock = new Object();
+    private Long pausedQueueId;
+    private Instant pausedObservedAt;
     private final AtomicBoolean playbackBusy = new AtomicBoolean(true);
     private final AtomicBoolean readFailureLogged = new AtomicBoolean();
     private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
 
+    @org.springframework.beans.factory.annotation.Autowired
     public PlaybackPressureMonitor(PlayerStateRepository playerStateRepository) {
+        this(playerStateRepository, Clock.systemUTC(), DEFAULT_PAUSED_BUSY_GRACE);
+    }
+
+    PlaybackPressureMonitor(PlayerStateRepository playerStateRepository, Clock clock, Duration pausedBusyGrace) {
         this.playerStateRepository = Objects.requireNonNull(playerStateRepository, "playerStateRepository");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.pausedBusyGrace = pausedBusyGrace == null || pausedBusyGrace.isNegative()
+                ? Duration.ZERO : pausedBusyGrace;
     }
 
     @PostConstruct
@@ -64,15 +81,61 @@ public final class PlaybackPressureMonitor {
         listeners.add(Objects.requireNonNull(listener, "listener"));
     }
 
-    private static boolean isBusy(PlayerState state) {
-        if (state == null) return true;
+    private boolean isBusy(PlayerState state) {
+        if (state == null) {
+            resetPauseTracking();
+            return true;
+        }
         String value = state.getState() == null ? "" : state.getState().trim().toLowerCase(Locale.ROOT);
         return switch (value) {
-            case "idle" -> false;
-            case "playing" -> true;
-            case "paused" -> state.getCurrentQueueId() != null;
-            default -> true;
+            case "idle" -> {
+                resetPauseTracking();
+                yield false;
+            }
+            case "playing" -> {
+                resetPauseTracking();
+                yield true;
+            }
+            case "paused" -> isPausedStillBusy(state);
+            default -> {
+                resetPauseTracking();
+                yield true;
+            }
         };
+    }
+
+    private boolean isPausedStillBusy(PlayerState state) {
+        Long queueId = state.getCurrentQueueId();
+        if (queueId == null) {
+            resetPauseTracking();
+            return false;
+        }
+        Instant now = clock.instant();
+        Instant persistedUpdatedAt = state.getUpdatedAt() != null ? state.getUpdatedAt().toInstant() : null;
+        Instant pausedAt;
+        if (persistedUpdatedAt != null && !persistedUpdatedAt.isAfter(now.plusSeconds(5))) {
+            pausedAt = persistedUpdatedAt;
+            synchronized (pauseLock) {
+                pausedQueueId = queueId;
+                pausedObservedAt = pausedAt;
+            }
+        } else {
+            synchronized (pauseLock) {
+                if (pausedObservedAt == null || !Objects.equals(pausedQueueId, queueId)) {
+                    pausedQueueId = queueId;
+                    pausedObservedAt = now;
+                }
+                pausedAt = pausedObservedAt;
+            }
+        }
+        return Duration.between(pausedAt, now).compareTo(pausedBusyGrace) < 0;
+    }
+
+    private void resetPauseTracking() {
+        synchronized (pauseLock) {
+            pausedQueueId = null;
+            pausedObservedAt = null;
+        }
     }
 
     private static void notifyListener(Runnable listener) {

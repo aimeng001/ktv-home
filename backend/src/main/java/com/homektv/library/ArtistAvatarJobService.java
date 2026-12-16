@@ -127,10 +127,36 @@ public class ArtistAvatarJobService {
                     "reason", "音乐元数据服务未启用");
         }
         enqueueKeys(keys, true, null, true);
+        int woke = wakeDeferredJobs(keys.isEmpty());
         return Map.of(
-                "queued", keys.size(),
+                "queued", Math.max(keys.size(), woke),
                 "alreadyPending", 0,
                 "nextWorkAt", Instant.now().toString());
+    }
+
+    /** Wakes pending avatar jobs deferred into the future so cooldown resets or retries resume immediately. */
+    public int wakeDeferredJobs() {
+        return wakeDeferredJobs(true);
+    }
+
+    private int wakeDeferredJobs(boolean triggerWorker) {
+        try {
+            int woke = jdbc.update("""
+                    UPDATE artist_avatar_jobs
+                    SET next_run_at = now(),
+                        last_error = NULL,
+                        updated_at = now()
+                    WHERE status = 'PENDING'
+                      AND (next_run_at > now() OR (last_error IS NOT NULL AND trim(last_error) <> ''))
+                    """);
+            if (triggerWorker) {
+                worker.trigger();
+            }
+            return woke;
+        } catch (DataAccessException failure) {
+            log.debug("artist avatar wake deferred skipped: {}", failure.getMessage());
+            return 0;
+        }
     }
 
     /** Triggers high-priority avatar scraping for a single artist (local-first, then online). */
@@ -219,9 +245,9 @@ public class ArtistAvatarJobService {
                                             ELSE artist_avatar_jobs.attempts END,
                             tried_providers = CASE WHEN artist_avatar_jobs.status IN ('FAILED', 'SKIPPED', 'REVIEW')
                                                    THEN '{}'::text[] ELSE artist_avatar_jobs.tried_providers END,
-                            next_run_at = CASE WHEN artist_avatar_jobs.status IN ('FAILED', 'SKIPPED', 'REVIEW')
-                                              THEN now() ELSE artist_avatar_jobs.next_run_at END,
-                            last_error = CASE WHEN artist_avatar_jobs.status IN ('FAILED', 'SKIPPED', 'REVIEW')
+                            next_run_at = CASE WHEN artist_avatar_jobs.status IN ('PENDING', 'FAILED', 'SKIPPED', 'REVIEW')
+                                              THEN LEAST(artist_avatar_jobs.next_run_at, now()) ELSE artist_avatar_jobs.next_run_at END,
+                            last_error = CASE WHEN artist_avatar_jobs.status IN ('PENDING', 'FAILED', 'SKIPPED', 'REVIEW')
                                               THEN NULL ELSE artist_avatar_jobs.last_error END,
                             updated_at = now()
                         """;

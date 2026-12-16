@@ -147,6 +147,7 @@ class MusicSourceControllerTest {
         Map<String, Object> result = fixture.controller.resetCooldown();
 
         verify(rateLimiter).resetCooldowns();
+        verify(fixture.avatarJobs).wakeDeferredJobs();
         verify(fixture.avatarJobs).enqueueUnresolvedProfilesAsync();
         assertThat(result).containsEntry("success", true).containsKey("providerStatus");
     }
