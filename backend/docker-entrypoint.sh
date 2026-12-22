@@ -5,8 +5,8 @@ PUID="${PUID:-}"
 PGID="${PGID:-}"
 
 # Prefer extracted Spring Boot layout (avoids NestedJar overhead and speeds up cold start).
-if [ -f /app/extracted/home-ktv-server.jar ]; then
-    JAVA_TARGET="/app/extracted/home-ktv-server.jar"
+if [ -f /app/extracted/app.jar ]; then
+    JAVA_TARGET="/app/extracted/app.jar"
 else
     JAVA_TARGET="/app/app.jar"
 fi
