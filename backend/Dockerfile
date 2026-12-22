@@ -31,30 +31,20 @@ COPY backend/src ./src
 COPY dist/tv-apk ./src/main/resources/static/tv-apk
 COPY --from=web-build /workspace/backend/src/main/resources/static/m ./src/main/resources/static/m
 RUN --mount=type=cache,target=/root/.m2 \
-    mvn -B clean package -DskipTests
+    mvn -B clean package -DskipTests \
+    && java -Djarmode=tools -jar /build/target/home-ktv-server.jar extract --destination /build/extracted \
+    && test -f /build/extracted/home-ktv-server.jar \
+    && test -d /build/extracted/lib
 
 FROM ${BASE_REGISTRY}/library/eclipse-temurin:21-jre-alpine
-ARG KTV_RELEASE_VERSION=0.1.0-dev
-ARG KTV_RELEASE_VERSION_CODE=1
-ARG KTV_GIT_SHA=unknown
-ARG KTV_BUILD_TIME=unknown
 WORKDIR /app
 
-ENV KTV_RELEASE_VERSION=${KTV_RELEASE_VERSION} \
-    KTV_RELEASE_VERSION_CODE=${KTV_RELEASE_VERSION_CODE} \
-    KTV_BUILD_GIT_SHA=${KTV_GIT_SHA} \
-    KTV_BUILD_TIME=${KTV_BUILD_TIME} \
-    KTV_DATA_PATH=/data \
-    KTV_RELEASE_ARMEABI_V7A_APK=classpath:/static/tv-apk/home-ktv-tv-${KTV_RELEASE_VERSION}-armeabi-v7a.apk \
-    KTV_RELEASE_ARM64_V8A_APK=classpath:/static/tv-apk/home-ktv-tv-${KTV_RELEASE_VERSION}-arm64-v8a.apk
-
-LABEL org.opencontainers.image.version="${KTV_RELEASE_VERSION}" \
-      org.opencontainers.image.revision="${KTV_GIT_SHA}" \
-      org.opencontainers.image.created="${KTV_BUILD_TIME}"
+ENV KTV_DATA_PATH=/data
 
 ARG APK_MIRROR=""
 
-# 打包 FFmpeg（含 ffprobe）以及用于歌手头像人脸居中的 Python/OpenCV（YuNet）。
+# Layer order: stable OS/vision/entrypoint/dependency layers first so version metadata
+# and app code changes never invalidate or force re-pulling heavy runtime layers.
 # Intel VAAPI requires the userspace iHD driver in addition to FFmpeg's VAAPI encoders.
 # intel-media-driver is x86_64-only, so keep the multi-architecture ARM64 image unchanged.
 RUN if [ -n "$APK_MIRROR" ]; then \
@@ -72,17 +62,31 @@ RUN if [ -n "$APK_MIRROR" ]; then \
     fi \
     && addgroup -S ktv \
     && adduser -S -D -H -G ktv ktv \
-    && mkdir -p /data /music /app/vision \
-    && chown ktv:ktv /app /app/vision /data /music
+    && mkdir -p /data /music /app/vision /app/extracted \
+    && chown ktv:ktv /app /app/vision /app/extracted /data /music
 
-COPY --from=build /build/target/home-ktv-server.jar app.jar
-COPY backend/src/main/resources/vision/ /app/vision/
-COPY backend/docker-entrypoint.sh /usr/local/bin/home-ktv-entrypoint
-RUN chmod 0555 /usr/local/bin/home-ktv-entrypoint && chmod 0444 /app/vision/* \
-    && java -Djarmode=tools -jar /app/app.jar extract --destination /app/extracted \
-    && test -f /app/extracted/app.jar \
-    && rm -f /app/app.jar \
-    && chown -R ktv:ktv /app/extracted
+COPY --chown=ktv:ktv --chmod=0444 backend/src/main/resources/vision/ /app/vision/
+COPY --chmod=0555 backend/docker-entrypoint.sh /usr/local/bin/home-ktv-entrypoint
+COPY --chown=ktv:ktv --from=build /build/extracted/lib /app/extracted/lib
+COPY --chown=ktv:ktv --from=build /build/extracted/home-ktv-server.jar /app/extracted/app.jar
+
+# Keep per-release metadata at the very end so changing version/SHA/timestamp never
+# invalidates any filesystem layer above.
+ARG KTV_RELEASE_VERSION=0.1.0-dev
+ARG KTV_RELEASE_VERSION_CODE=1
+ARG KTV_GIT_SHA=unknown
+ARG KTV_BUILD_TIME=unknown
+
+ENV KTV_RELEASE_VERSION=${KTV_RELEASE_VERSION} \
+    KTV_RELEASE_VERSION_CODE=${KTV_RELEASE_VERSION_CODE} \
+    KTV_BUILD_GIT_SHA=${KTV_GIT_SHA} \
+    KTV_BUILD_TIME=${KTV_BUILD_TIME} \
+    KTV_RELEASE_ARMEABI_V7A_APK=classpath:/static/tv-apk/home-ktv-tv-${KTV_RELEASE_VERSION}-armeabi-v7a.apk \
+    KTV_RELEASE_ARM64_V8A_APK=classpath:/static/tv-apk/home-ktv-tv-${KTV_RELEASE_VERSION}-arm64-v8a.apk
+
+LABEL org.opencontainers.image.version="${KTV_RELEASE_VERSION}" \
+      org.opencontainers.image.revision="${KTV_GIT_SHA}" \
+      org.opencontainers.image.created="${KTV_BUILD_TIME}"
 
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/home-ktv-entrypoint"]

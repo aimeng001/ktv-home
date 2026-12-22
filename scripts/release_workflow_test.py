@@ -159,6 +159,27 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
         self.assertIn("KTV_DATA_PATH=/data", dockerfile)
 
+    def test_docker_image_keeps_stable_layers_before_release_metadata(self) -> None:
+        dockerfile = DOCKERFILE.read_text(encoding="utf-8")
+
+        apk_pos = dockerfile.index("apk add --no-cache ffmpeg")
+        vision_pos = dockerfile.index("backend/src/main/resources/vision/ /app/vision/")
+        entrypoint_pos = dockerfile.index("backend/docker-entrypoint.sh /usr/local/bin/home-ktv-entrypoint")
+        lib_pos = dockerfile.index("/build/extracted/lib /app/extracted/lib")
+        app_pos = dockerfile.index("/build/extracted/home-ktv-server.jar /app/extracted/app.jar")
+        version_pos = dockerfile.index("ARG KTV_RELEASE_VERSION=")
+        sha_pos = dockerfile.index("ARG KTV_GIT_SHA=")
+        build_time_pos = dockerfile.index("ARG KTV_BUILD_TIME=")
+
+        self.assertLess(apk_pos, vision_pos)
+        self.assertLess(vision_pos, lib_pos)
+        self.assertLess(entrypoint_pos, lib_pos)
+        self.assertLess(lib_pos, app_pos)
+        self.assertLess(app_pos, version_pos)
+        self.assertLess(app_pos, sha_pos)
+        self.assertLess(app_pos, build_time_pos)
+        self.assertNotIn("rm -f /app/app.jar", dockerfile)
+
 
 if __name__ == "__main__":
     unittest.main()
