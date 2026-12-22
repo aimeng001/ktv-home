@@ -26,7 +26,9 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -317,8 +319,12 @@ public class StreamController {
             ResolvedStreamEntry cached = resolvedStreamCache.get(fileId);
             if (cached != null) {
                 long now = System.nanoTime();
-                if (now < cached.expiresAtNanos()) {
-                    // Trust verified metadata within TTL to avoid 3x VFS/SMB stat calls on every Range request.
+                BasicFileAttributes attrs = now < cached.expiresAtNanos()
+                        ? readRegularFileAttributes(cached.safePath())
+                        : null;
+                if (attrs != null
+                        && attrs.size() == cached.fileSize()
+                        && attrs.lastModifiedTime().toMillis() == cached.lastModifiedMillis()) {
                     sf = cached.songFile();
                     safePath = cached.safePath();
                     file = cached.safePath().toFile();
@@ -347,12 +353,13 @@ public class StreamController {
             } catch (ApiException e) {
                 return ResponseEntity.notFound().build();
             }
-            file = safePath.toFile();
-            if (!file.exists() || !file.isFile()) {
+            BasicFileAttributes attrs = readRegularFileAttributes(safePath);
+            if (attrs == null) {
                 return ResponseEntity.notFound().build();
             }
-            cachedFileSize = file.length();
-            cachedLastModified = file.lastModified();
+            file = safePath.toFile();
+            cachedFileSize = attrs.size();
+            cachedLastModified = attrs.lastModifiedTime().toMillis();
             if (canUseMetadataCache) {
                 resolvedStreamCache.put(fileId, new ResolvedStreamEntry(
                         sf, safePath, cachedFileSize, cachedLastModified,
@@ -543,6 +550,15 @@ public class StreamController {
             session.close();
             mediaStreamLease.closeBeforeBodyIfReserved();
             throw error;
+        }
+    }
+
+    private static BasicFileAttributes readRegularFileAttributes(Path path) {
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
+            return attrs.isRegularFile() ? attrs : null;
+        } catch (IOException | SecurityException ignored) {
+            return null;
         }
     }
 

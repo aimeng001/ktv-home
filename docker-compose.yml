@@ -60,7 +60,7 @@ services:
       KTV_DISCOVERY_ENABLED: ${KTV_DISCOVERY_ENABLED:-true}
       KTV_DISCOVERY_NAME: ${KTV_DISCOVERY_NAME:-家庭KTV}
       KTV_AI_ALLOW_PRIVATE_NETWORK: ${KTV_AI_ALLOW_PRIVATE_NETWORK:-false}
-      JAVA_TOOL_OPTIONS: "${JAVA_TOOL_OPTIONS:--Xms256m -Xmx2048m -XX:+UseG1GC -XX:MaxGCPauseMillis=50 -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/data -XX:+ExitOnOutOfMemoryError}"
+      JAVA_TOOL_OPTIONS: "${JAVA_TOOL_OPTIONS:--Xms256m -Xmx2048m -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/data -XX:+ExitOnOutOfMemoryError -XX:+UseG1GC -XX:MaxGCPauseMillis=50}"
       TZ: ${TZ:-Asia/Shanghai}
     mem_limit: ${KTV_APP_MEMORY_LIMIT:-4g}
     ports:
