@@ -576,4 +576,65 @@ describe('usePlayerStore', () => {
     expect(p.wasWebHostBeforeDisconnect).toBe(false)
     expect(p.isSilentConsole).toBe(true)
   })
+
+  it('handles console override, seek_sequence progress ordering, non-object songs, pitch bounds, and play_error tracking', () => {
+    vi.stubGlobal('WebSocket', SocketStub)
+    const p = usePlayerStore()
+    p.tvOnline = false
+    p.modeOverride = 'console'
+    expect(p.isSilentConsole).toBe(true)
+    p.modeOverride = 'auto'
+
+    // applySnapshot with non-object playing.song and queue item.song
+    p.applySnapshot({
+      stateRevision: 10,
+      state: 'playing',
+      seekSequence: 5,
+      playing: { queueId: 77, song: null, orderedByNick: 'A' },
+      list: [{ queueId: 78, song: null }],
+    })
+    expect(p.nowPlaying.song).toBeNull()
+    expect(p.queue[0].song).toBeNull()
+
+    // Older seek_sequence progress is ignored; equal/newer seek_sequence updates both fields
+    p.handleEvent('progress', { queue_id: 77, position_ms: 1000, seek_sequence: 4 })
+    expect(p.positionMs).toBe(0)
+    expect(p.seekSequence).toBe(5)
+    p.handleEvent('progress', { queue_id: 77, position_ms: 3500, seek_sequence: 6 })
+    expect(p.positionMs).toBe(3500)
+    expect(p.seekSequence).toBe(6)
+
+    // Pitch clamping and non-numeric guards
+    p.setPitch('bad')
+    expect(p.pitchSemitones).toBe(0)
+    p.adjustPitch(3)
+    expect(p.pitchSemitones).toBe(3)
+    p.adjustPitch('invalid')
+    expect(p.pitchSemitones).toBe(3)
+    p.setPitch(9)
+    expect(p.pitchSemitones).toBe(6)
+    p.setPitch(-9)
+    expect(p.pitchSemitones).toBe(-6)
+
+    // replayPendingReports returns 0 when not active host
+    expect(p.replayPendingReports()).toBe(0)
+
+    // reportProgress defaults null seekSequence to 0; reportPlayError tracks in-flight when sent
+    p.connect()
+    const socket = p.socket
+    socket.onStatus(true)
+    p.handleEvent('player_role', { role: 'ACTIVE', generation: 9 })
+    socket.send = vi.fn(() => true)
+    p.seekSequence = null
+    p.reportProgress(77, 1200)
+    expect(socket.send).toHaveBeenLastCalledWith({
+      type: 'progress',
+      payload: { queue_id: 77, position_ms: 1200, generation: 9, seek_sequence: 0 },
+    })
+
+    expect(p.reportPlayError(11, 77, 'codec error')).toBe(true)
+    expect(socket.inFlightReports).toEqual([
+      { kind: 'play_error', queueId: 77, fileId: 11, message: 'codec error' },
+    ])
+  })
 })

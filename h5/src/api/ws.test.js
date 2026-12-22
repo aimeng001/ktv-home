@@ -421,4 +421,35 @@ describe('KtvSocket', () => {
     expect(FakeWebSocket.instances).toHaveLength(2)
     socket.close()
   })
+
+  it('guards invalid descriptors, deduplicates and bounds pending/in-flight reports, and ignores unbound close helpers', () => {
+    const socket = new KtvSocket()
+    // Calling close/helpers before connecting exercises unbound-event and null-socket guards
+    socket.close()
+    socket._armPongTimeout(null, 0)
+
+    socket.queueReport(null)
+    socket.queueReport({})
+    socket.trackInFlightReport(null)
+    socket.trackInFlightReport({})
+    socket.acknowledgeReport('finished', null)
+    expect(socket.pendingReportCount).toBe(0)
+    expect(socket.inFlightReports).toHaveLength(0)
+
+    for (let i = 1; i <= 21; i++) {
+      socket.queueReport({ kind: 'finished', queueId: i })
+      socket.trackInFlightReport({ kind: 'finished', queueId: i })
+    }
+    // Duplicate entries are ignored without evicting
+    socket.queueReport({ kind: 'finished', queueId: 21 })
+    socket.trackInFlightReport({ kind: 'finished', queueId: 21 })
+    expect(socket.pendingReportCount).toBe(20)
+    expect(socket.inFlightReports).toHaveLength(20)
+    expect(socket.pendingReports[0].queueId).toBe(2)
+    expect(socket.inFlightReports[0].queueId).toBe(2)
+
+    socket.acknowledgeReport(null, 2)
+    expect(socket.pendingReportCount).toBe(19)
+    expect(socket.inFlightReports).toHaveLength(19)
+  })
 })

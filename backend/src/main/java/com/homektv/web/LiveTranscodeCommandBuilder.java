@@ -19,6 +19,10 @@ final class LiveTranscodeCommandBuilder {
     static final String FAST_ANALYZE_DURATION = "500000";
     private static final int MAX_OUTPUT_WIDTH = 1920;
     private static final int MAX_OUTPUT_HEIGHT = 1080;
+    private static final double NON_INDEXED_PRE_SEEK_SECONDS = 12.0;
+    private static final Set<String> NON_INDEXED_STREAM_FORMATS = Set.of(
+            "ts", "mpegts", "mpeg-ts", "m2ts", "mts", "mpg", "mpeg", "vob", "dat"
+    );
     private static final Set<String> VAAPI_DECODE_SAFE_CODECS = Set.of(
             "h264", "avc1", "h.264", "hevc", "h265", "h.265", "mpeg2video", "vp8", "vp9"
     );
@@ -60,7 +64,20 @@ final class LiveTranscodeCommandBuilder {
                        Integer audioTrack, boolean copyVideo, boolean copyAudio, boolean mergeTracks,
                        TranscodeHardwareService.HardwareStatus hardwareStatus) {
         boolean hasPositiveSeek = startSeconds != null && startSeconds > 0;
-        // 非零偏移 Seek 时必须禁用 -c:v copy：大 GOP (例如 8.54s) 下 -noaccurate_seek 会导致
+        boolean twoStageSeek = hasPositiveSeek && isNonIndexedStreamContainer(songFile, source);
+        double inputSeekSeconds = 0.0;
+        double outputSeekSeconds = 0.0;
+        if (hasPositiveSeek) {
+            if (twoStageSeek) {
+                // TS/MPG/M2TS/VOB 等无索引流容器单段输入 -ss 可能越过前一 I 帧导致黑屏/定格数秒；
+                // 改为粗跳预卷 + 解码后输出 -ss 精准裁剪。
+                outputSeekSeconds = Math.min(startSeconds, NON_INDEXED_PRE_SEEK_SECONDS);
+                inputSeekSeconds = Math.max(0.0, startSeconds - outputSeekSeconds);
+            } else {
+                inputSeekSeconds = startSeconds;
+            }
+        }
+        // 非零偏移 Seek 时必须禁用 -c:v copy：大 GOP (例如 8.54s/10s) 下 -noaccurate_seek 会导致
         // 视频倒退到前一关键帧，而重编码音频被精确裁到目标时间，产生数秒音画撕裂或歌词偏移。
         boolean effectiveCopyVideo = copyVideo && !hasPositiveSeek;
         boolean useHardware = !effectiveCopyVideo
@@ -97,9 +114,9 @@ final class LiveTranscodeCommandBuilder {
             command.add("-vaapi_device");
             command.add(hardwareStatus.device());
         }
-        if (hasPositiveSeek) {
+        if (inputSeekSeconds > 0.001) {
             command.add("-ss");
-            command.add(String.format(Locale.US, "%.3f", startSeconds));
+            command.add(String.format(Locale.US, "%.3f", inputSeekSeconds));
         }
         command.add("-i");
         command.add(source.getAbsolutePath());
@@ -169,6 +186,11 @@ final class LiveTranscodeCommandBuilder {
                     command.add("0:a?");
                 }
             }
+        }
+
+        if (outputSeekSeconds > 0.001) {
+            command.add("-ss");
+            command.add(String.format(Locale.US, "%.3f", outputSeekSeconds));
         }
 
         if (effectiveCopyVideo) {
@@ -247,7 +269,9 @@ final class LiveTranscodeCommandBuilder {
             command.add("yuv420p");
         }
 
-        boolean effectiveCopyAudio = copyAudio && !shouldMerge;
+        // 非零偏移 Seek 时同样必须禁用 -c:a copy：否则视频从目标时间精确重编，音频却从前一关键帧拷贝，
+        // -avoid_negative_ts make_zero 会将首帧视频拉伸冻结 (target - keyframe) 秒并导致声音提前数秒。
+        boolean effectiveCopyAudio = copyAudio && !shouldMerge && !hasPositiveSeek;
         if (effectiveCopyAudio) {
             command.add("-c:a");
             command.add("copy");
@@ -277,6 +301,28 @@ final class LiveTranscodeCommandBuilder {
         command.add("frag_keyframe+empty_moov+default_base_moof");
         command.add("pipe:1");
         return List.copyOf(command);
+    }
+
+    private static boolean isNonIndexedStreamContainer(SongFile songFile, File source) {
+        if (songFile != null && songFile.getFormat() != null) {
+            String[] tokens = songFile.getFormat().trim().toLowerCase(Locale.ROOT).split("[\\s,;/|]+");
+            for (String token : tokens) {
+                if (NON_INDEXED_STREAM_FORMATS.contains(token)
+                        || token.startsWith("mpegts")
+                        || token.startsWith("mpeg-ts")) {
+                    return true;
+                }
+            }
+        }
+        if (source != null) {
+            String name = source.getName();
+            int dot = name.lastIndexOf('.');
+            if (dot >= 0 && dot + 1 < name.length()) {
+                String ext = name.substring(dot + 1).trim().toLowerCase(Locale.ROOT);
+                return NON_INDEXED_STREAM_FORMATS.contains(ext);
+            }
+        }
+        return false;
     }
 
     private static boolean isKnownField(String value) {

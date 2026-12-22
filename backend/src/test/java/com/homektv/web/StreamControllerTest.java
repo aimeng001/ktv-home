@@ -1705,9 +1705,18 @@ class StreamControllerTest {
         aacSong.setAudioCodec("aac");
         File aacFile = new File("test.mkv");
 
-        // 1. 单音轨 AAC 允许 copyAudio（无论视频是否直拷）
+        // 1. 单音轨 AAC 在从头播放 (startSeconds 为 null 或 0) 时允许 copyAudio
         assertThat(controller.shouldCopyAudio(aacSong, aacFile, true, false, null)).isTrue();
         assertThat(controller.shouldCopyAudio(aacSong, aacFile, false, false, null)).isTrue();
+        assertThat(controller.shouldCopyAudio(aacSong, aacFile, 0.0, false, false, null)).isTrue();
+
+        // 2. 非零偏移 Seek 时禁止 copyAudio（防止画面精确重编、音频回退关键帧导致冻结与音画错位）
+        assertThat(controller.shouldCopyAudio(aacSong, aacFile, 45.2, false, false, null)).isFalse();
+        SongFile seekUnprobed = new SongFile();
+        seekUnprobed.setId(105L);
+        seekUnprobed.setAudioTracks(1);
+        assertThat(controller.shouldCopyAudio(seekUnprobed, aacFile, 12.5, false, false, null)).isFalse();
+        verify(ffprobe, org.mockito.Mockito.never()).probe(aacFile.toPath());
 
         // 3. mergeTracks=true 时禁止 copyAudio
         assertThat(controller.shouldCopyAudio(aacSong, aacFile, true, true, null)).isFalse();

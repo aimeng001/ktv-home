@@ -6,6 +6,7 @@
  */
 
 const BROWSER_NATIVE_EXT_RE = /\.(mp4|m4v|webm|mp3|flac|m4a|wav|ogg)(?:$|\?)/i
+const MKV_EXT_RE = /\.mkv(?:$|\?)/i
 const AUDIO_EXT_RE = /\.(mp3|flac|m4a|wav|ogg)(?:$|\?)/i
 const NATIVE_FORMAT_TOKENS = new Set(['mp4', 'm4v', 'mov', 'webm', 'mp3', 'flac', 'm4a', 'aac', 'ogg', 'wav'])
 const NATIVE_VIDEO_CODECS = new Set(['h264', 'avc', 'avc1', 'h.264', 'vp8', 'vp9', 'av1', 'av01'])
@@ -38,12 +39,14 @@ export function isBrowserNativeFormat(playback, song) {
   if (aCodec && !NATIVE_AUDIO_CODECS.has(aCodec)) return false
 
   const fmt = String(playback.format || song?.format || '').trim().toLowerCase()
-  if (fmt) {
-    const tokens = fmt.split(/[\s,;/|]+/).filter(Boolean)
-    if (tokens.includes('matroska') || tokens.includes('mkv')) return false
-    if (tokens.some(token => NATIVE_FORMAT_TOKENS.has(token))) return true
-  }
   const url = String(playback.streamUrl || '')
+  const tokens = fmt ? fmt.split(/[\s,;/|]+/).filter(Boolean) : []
+  if (tokens.includes('matroska') || tokens.includes('mkv') || MKV_EXT_RE.test(url)) {
+    // Allow single-track MKV with known browser-compatible codecs to try native Range direct play;
+    // browsers without MKV demux support (e.g. Safari) fall back to backend live transcode on error.
+    return !audioOnly && playback.audioTracks === 1 && Boolean(vCodec) && Boolean(aCodec)
+  }
+  if (tokens.some(token => NATIVE_FORMAT_TOKENS.has(token))) return true
   return BROWSER_NATIVE_EXT_RE.test(url)
 }
 

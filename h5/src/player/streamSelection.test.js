@@ -159,4 +159,37 @@ describe('streamSelection', () => {
     })
     expect(withSid.url).toBe('/api/stream/92?transcode=true&sid=tab-alpha-1')
   })
+
+  it('allows single-track compatible MKV native Range play and keeps multi-track or unknown MKV on live transcode', () => {
+    const h264AacMkv = {
+      kind: 'NATIVE', status: 'READY', sourceFileId: 120,
+      streamUrl: '/api/stream/120', audioTracks: 1, format: 'matroska,webm',
+      videoCodec: 'h264', audioCodec: 'aac'
+    }
+    expect(isBrowserNativeFormat(h264AacMkv, { mediaType: 'MV' })).toBe(true)
+    expect(buildWebStreamSpec({ playback: h264AacMkv, song: { mediaType: 'MV' } })).toEqual({
+      url: '/api/stream/120', liveTranscode: false, trackSwitchedByServer: false, isAudioOnly: false
+    })
+
+    // Browser error fallback (e.g. Safari) still switches cleanly to live transcode with seek offset
+    expect(buildWebStreamSpec({
+      playback: h264AacMkv, song: { mediaType: 'MV' }, forceTranscode: true, startSeconds: 45.2
+    }).url).toBe('/api/stream/120?transcode=true&start=45.200')
+
+    // Extension-based .mkv URL with compatible VP9 + Opus codecs
+    const mkvByExt = {
+      kind: 'NATIVE', status: 'READY', sourceFileId: 121,
+      streamUrl: '/api/stream/121.mkv', audioTracks: 1,
+      videoCodec: 'vp9', audioCodec: 'opus'
+    }
+    expect(isBrowserNativeFormat(mkvByExt, { mediaType: 'KTV_VIDEO' })).toBe(true)
+
+    // Multi-track, missing codec, incompatible codec, or audio-only MKV must stay on live transcode
+    expect(isBrowserNativeFormat({ ...h264AacMkv, audioTracks: 2 }, { mediaType: 'MV' })).toBe(false)
+    expect(isBrowserNativeFormat({ ...h264AacMkv, videoCodec: undefined }, { mediaType: 'MV' })).toBe(false)
+    expect(isBrowserNativeFormat({ ...h264AacMkv, audioCodec: undefined }, { mediaType: 'MV' })).toBe(false)
+    expect(isBrowserNativeFormat({ ...h264AacMkv, videoCodec: 'hevc' }, { mediaType: 'MV' })).toBe(false)
+    expect(isBrowserNativeFormat({ ...h264AacMkv, audioCodec: 'ac3' }, { mediaType: 'MV' })).toBe(false)
+    expect(isBrowserNativeFormat({ ...h264AacMkv, format: 'mkv' }, { mediaType: 'AUDIO' })).toBe(false)
+  })
 })

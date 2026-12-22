@@ -182,6 +182,68 @@ class LiveTranscodeCommandBuilderTest {
     }
 
     @Test
+    void forcesAudioTranscodeWhenSeekingEvenIfCopyAudioRequested() {
+        File source = temp.resolve("single-track-aac.mkv").toFile();
+        SongFile song = new SongFile();
+        song.setFormat("matroska,webm");
+        song.setAudioTracks(1);
+
+        List<String> seekCommand = builder.build(source, song, 45.2, null, true, true, false);
+
+        assertThat(seekCommand).containsSubsequence("-ss", "45.200", "-i", source.getAbsolutePath());
+        assertThat(seekCommand).containsSubsequence("-c:v", "libx264", "-c:a", "aac", "-ar", "48000", "-ac", "2");
+        assertThat(seekCommand).doesNotContain("copy");
+        assertThat(seekCommand).doesNotContain("-noaccurate_seek");
+    }
+
+    @Test
+    void usesTwoStageSeekForNonIndexedStreamContainersOnly() {
+        SongFile tsSong = new SongFile();
+        tsSong.setFormat("mpegts");
+        tsSong.setAudioTracks(1);
+        File tsFile = temp.resolve("karaoke.ts").toFile();
+
+        List<String> farSeek = builder.build(tsFile, tsSong, 45.2, null, true, true, false);
+        assertThat(farSeek).containsSubsequence(
+                "-ss", "33.200", "-i", tsFile.getAbsolutePath(),
+                "-map", "0:V:0?", "-map", "0:a?",
+                "-ss", "12.000", "-c:v", "libx264", "-c:a", "aac");
+        assertThat(farSeek).doesNotContain("copy");
+
+        List<String> nearSeek = builder.build(tsFile, tsSong, 5.2, null, false, false, false);
+        assertThat(nearSeek.indexOf("-ss")).isGreaterThan(nearSeek.indexOf("-i"));
+        assertThat(nearSeek).containsSubsequence("-ss", "5.200", "-c:v", "libx264");
+
+        // Extensionless file with format="mpeg-ts" and dual-track merge also uses two-stage seek after -map [aout]
+        SongFile dualTs = new SongFile();
+        dualTs.setFormat("mpeg-ts");
+        dualTs.setAudioTracks(2);
+        File binFile = temp.resolve("stream.bin").toFile();
+        List<String> mergedSeek = builder.build(binFile, dualTs, 25.0, null, false, false, true);
+        assertThat(mergedSeek).containsSubsequence(
+                "-ss", "13.000", "-i", binFile.getAbsolutePath(),
+                "-map", "[vout]", "-map", "[aout]",
+                "-ss", "12.000", "-c:v", "libx264", "-c:a", "aac");
+
+        // .mpg / .m2ts / .vob detected by filename extension
+        SongFile unknownFormat = new SongFile();
+        unknownFormat.setFormat("unknown");
+        for (String ext : List.of("mpg", "m2ts", "vob", "dat")) {
+            File f = temp.resolve("disc." + ext).toFile();
+            List<String> cmd = builder.build(f, unknownFormat, 20.0);
+            assertThat(cmd).containsSubsequence("-ss", "8.000", "-i", f.getAbsolutePath(), "-ss", "12.000");
+        }
+
+        // Indexed containers (mkv / mp4) keep single-stage input -ss only
+        SongFile mkvSong = new SongFile();
+        mkvSong.setFormat("matroska,webm");
+        File mkvFile = temp.resolve("indexed.mkv").toFile();
+        List<String> mkvSeek = builder.build(mkvFile, mkvSong, 45.2);
+        assertThat(mkvSeek.stream().filter("-ss"::equals).count()).isEqualTo(1);
+        assertThat(mkvSeek).containsSubsequence("-ss", "45.200", "-i", mkvFile.getAbsolutePath());
+    }
+
+    @Test
     void capsLiveSoftTranscodeThreadsAndAddsProbeLimitsBeforeInput() {
         File source = temp.resolve("legacy.rmvb").toFile();
         SongFile song = new SongFile();

@@ -9,6 +9,7 @@ backend/target/
 h5/node_modules/
 h5/dist/
 h5/.vite/
+h5/coverage/
 npm-debug.log*
 
 # ===== Android / TV APK =====

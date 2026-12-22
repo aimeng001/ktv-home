@@ -86,11 +86,11 @@ function read(path, options = {}) {
  * @param {object} [options] - fetch 配置项（如 method、body、headers）/ fetch options
  * @returns {Promise<object|string|null>} 解析后的响应体 / parsed response body
  */
-async function request(path, options = {}) {
-  const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData
+async function request(path, options = {}, { blob = false } = {}) {
+  const isFormData = !blob && typeof FormData !== 'undefined' && options.body instanceof FormData
   const { headers: optionHeaders, timeoutMs = 0, signal: callerSignal, ...fetchOptions } = options
   const headers = {
-    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+    ...(blob || isFormData ? {} : { 'Content-Type': 'application/json' }),
     ...(optionHeaders || {})
   }
   if (path === '/admin' || path.startsWith('/admin/')) {
@@ -123,47 +123,14 @@ async function request(path, options = {}) {
     err.status = res.status
     throw err
   }
+  if (blob) return res.blob()
   if (res.status === 204) return null
   const ct = res.headers.get('content-type') || ''
   return ct.includes('application/json') ? res.json() : res.text()
 }
 
-async function requestBlob(path, options = {}) {
-  const { headers: optionHeaders, timeoutMs = 0, signal: callerSignal, ...fetchOptions } = options
-  const headers = {
-    ...(optionHeaders || {})
-  }
-  if (path === '/admin' || path.startsWith('/admin/')) {
-    const token = getAdminToken()
-    if (token) headers['X-Admin-Token'] = token
-  }
-  const link = linkAbortSignals(callerSignal, timeoutMs)
-  let res
-  try {
-    res = await fetch(BASE + path, {
-      ...fetchOptions,
-      headers,
-      signal: link.signal
-    })
-  } catch (error) {
-    link.cleanup()
-    if (link.timedOut()) throw timeoutError()
-    throw error
-  }
-  link.cleanup()
-  if (!res.ok) {
-    let body = null
-    try { body = await res.json() } catch { /* ignore */ }
-    if (res.status === 401 && body?.code === 'ADMIN_AUTH_REQUIRED') {
-      clearAdminToken()
-      window.dispatchEvent(new CustomEvent('home-ktv-admin-auth-required'))
-    }
-    const err = new Error(body?.message || `HTTP ${res.status}`)
-    err.code = body?.code
-    err.status = res.status
-    throw err
-  }
-  return res.blob()
+function requestBlob(path, options = {}) {
+  return request(path, options, { blob: true })
 }
 
 export const api = {

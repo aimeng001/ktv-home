@@ -357,6 +357,36 @@ describe('api client admin authentication', () => {
     window.removeEventListener('home-ktv-admin-auth-required', required)
   })
 
+  it('aborts linked requests immediately when caller signal is already aborted', async () => {
+    const controller = new AbortController()
+    controller.abort(new Error('cancelled-before-send'))
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, opts) => {
+      expect(opts.signal.aborted).toBe(true)
+      return Promise.reject(new DOMException('Aborted', 'AbortError'))
+    })
+
+    await expect(api.searchSongs('晴天', '', 0, { signal: controller.signal })).rejects.toThrow()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('propagates network errors from blob endpoints and timeout errors from read endpoints', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new TypeError('network down'))
+    await expect(api.adminExportWishesCsv()).rejects.toThrow('network down')
+
+    vi.useFakeTimers()
+    try {
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce((_url, opts) => new Promise((_resolve, reject) => {
+        opts.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      }))
+      const promise = api.searchSongs('晴天', '', 0, { timeoutMs: 25 })
+      const expectation = expect(promise).rejects.toMatchObject({ code: 'TIMEOUT' })
+      await vi.advanceTimersByTimeAsync(25)
+      await expectation
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('keeps standard request headers when FormData is unavailable in the runtime', async () => {
     vi.stubGlobal('FormData', undefined)
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({ ok: true }))

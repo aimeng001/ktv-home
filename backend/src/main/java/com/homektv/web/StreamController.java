@@ -395,7 +395,7 @@ public class StreamController {
                         .build();
             }
             boolean copyVideo = shouldCopyVideo(sf, file, startSeconds, forceTranscode, effectiveMerge, audioTrack, softVideo, reencodeVideo);
-            boolean copyAudio = shouldCopyAudio(sf, file, copyVideo, effectiveMerge, audioTrack);
+            boolean copyAudio = shouldCopyAudio(sf, file, startSeconds, copyVideo, effectiveMerge, audioTrack);
             return serveOnTheFlyTranscodeStream(fileId, file, sf, startSeconds, audioTrack, copyVideo, copyAudio, effectiveMerge, softVideo, request);
         }
 
@@ -445,6 +445,11 @@ public class StreamController {
     }
 
     boolean shouldCopyAudio(SongFile sf, File file, boolean copyVideo, boolean mergeTracks, Integer audioTrack) {
+        return shouldCopyAudio(sf, file, null, copyVideo, mergeTracks, audioTrack);
+    }
+
+    boolean shouldCopyAudio(SongFile sf, File file, Double startSeconds, boolean copyVideo, boolean mergeTracks, Integer audioTrack) {
+        if (startSeconds != null && startSeconds > 0) return false;
         if (mergeTracks) return false;
         if (audioTrack != null && audioTrack > 0) return false;
         if (sf.getAudioTracks() > 1) return false;
