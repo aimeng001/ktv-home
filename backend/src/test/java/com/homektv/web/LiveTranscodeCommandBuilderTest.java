@@ -230,4 +230,40 @@ class LiveTranscodeCommandBuilderTest {
         assertThat(rkmppCmd).containsSubsequence("-pix_fmt", "nv12", "-c:v", "h264_rkmpp", "-g", "30", "-bf", "0");
         assertThat(rkmppCmd).doesNotContain("-vaapi_device", "libx264", "-preset", "-crf");
     }
+
+    @Test
+    void usesFullHardwareVaapiPipelineAndFastProbeForKnownCodecs() {
+        var vaapi = new com.homektv.library.TranscodeHardwareService.HardwareStatus(
+                true, "Intel VAAPI", "/dev/dri/renderD128", List.of("h264"), "vaapi", null);
+
+        File hdSource = temp.resolve("hd-hevc.mkv").toFile();
+        SongFile hdSong = new SongFile();
+        hdSong.setFormat("matroska");
+        hdSong.setVideoCodec("hevc");
+        hdSong.setAudioCodec("aac");
+        hdSong.setResolution("1920x1080");
+        hdSong.setAudioTracks(2);
+
+        List<String> hdCmd = builder.build(hdSource, hdSong, null, null, false, false, false, vaapi);
+        assertThat(hdCmd).containsSubsequence(
+                "-probesize", LiveTranscodeCommandBuilder.FAST_PROBE_SIZE,
+                "-analyzeduration", LiveTranscodeCommandBuilder.FAST_ANALYZE_DURATION,
+                "-hwaccel", "vaapi",
+                "-hwaccel_device", "/dev/dri/renderD128",
+                "-hwaccel_output_format", "vaapi");
+        assertThat(hdCmd).doesNotContain("-vf", "hwupload");
+        assertThat(hdCmd).containsSubsequence("-map", "0:a:0", "-map", "0:a:1", "-c:v", "h264_vaapi");
+
+        File uhdSource = temp.resolve("uhd-h264.mp4").toFile();
+        SongFile uhdSong = new SongFile();
+        uhdSong.setFormat("mp4");
+        uhdSong.setVideoCodec("h264");
+        uhdSong.setAudioCodec("aac");
+        uhdSong.setResolution("3840x2160");
+        uhdSong.setAudioTracks(1);
+
+        List<String> uhdCmd = builder.build(uhdSource, uhdSong, null, null, false, false, false, vaapi);
+        assertThat(uhdCmd).containsSubsequence("-hwaccel", "vaapi", "-vf", "scale_vaapi=w=1920:h=1080:format=nv12");
+        assertThat(uhdCmd).doesNotContain("hwupload");
+    }
 }

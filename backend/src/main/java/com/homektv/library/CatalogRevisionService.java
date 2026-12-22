@@ -8,12 +8,21 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 import static com.homektv.library.LibraryScanStateStore.ACTIVE_LIBRARY_KEY;
 
-/** Transactional revision source for all committed catalog mutations. */
+/**
+ * Transactional revision source for all committed catalog mutations.
+ * Keeps an in-process AtomicLong mirror so single-node cache reads incur zero
+ * database transactions or connection checkouts after initial warm-up.
+ */
 @Service
 public class CatalogRevisionService {
+    private static final long UNINITIALIZED = -1L;
+
     private final JdbcTemplate jdbc;
+    private final AtomicLong cachedRevision = new AtomicLong(UNINITIALIZED);
     private LibraryCatalogStatsService catalogStats;
     private ArtistDirectoryProjectionService directoryProjection;
 
@@ -43,7 +52,20 @@ public class CatalogRevisionService {
                  RETURNING revision
                 """, Long.class, ACTIVE_LIBRARY_KEY);
         long nextRevision = revision == null ? 0L : revision;
+        cachedRevision.set(nextRevision);
         CatalogCacheEpoch.bump();
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status != STATUS_COMMITTED) {
+                        // Rolled back: force next read to re-sync from the database.
+                        cachedRevision.set(UNINITIALIZED);
+                        CatalogCacheEpoch.bump();
+                    }
+                }
+            });
+        }
         if (catalogStats != null || directoryProjection != null) {
             Runnable refreshes = () -> {
                 if (catalogStats != null) catalogStats.requestRefresh();
@@ -60,8 +82,18 @@ public class CatalogRevisionService {
         return nextRevision;
     }
 
-    @Transactional(readOnly = true)
     public long current() {
+        long cached = cachedRevision.get();
+        if (cached >= 0L) {
+            return cached;
+        }
+        long loaded = readRevisionFromDb();
+        cachedRevision.compareAndSet(UNINITIALIZED, loaded);
+        long after = cachedRevision.get();
+        return after >= 0L ? after : loaded;
+    }
+
+    private long readRevisionFromDb() {
         Long revision = jdbc.query("""
                 SELECT revision
                   FROM library_catalog_revision

@@ -39,7 +39,18 @@ class LargeSnapshotProtocolTest {
 
     @Test
     void playback_broadcast_never_sends_an_over_budget_snapshot_frame() throws Exception {
-        WsBroadcaster broadcaster = new WsBroadcaster(new ObjectMapper());
+        java.util.concurrent.atomic.AtomicInteger chunkSerializations = new java.util.concurrent.atomic.AtomicInteger();
+        ObjectMapper spyMapper = org.mockito.Mockito.spy(new ObjectMapper());
+        doAnswer(invocation -> {
+            Object value = invocation.getArgument(1);
+            if (value instanceof WsEvent event && WsEvent.SNAPSHOT_CHUNK.equals(event.type())
+                    && event.payload() instanceof QueueSnapshotChunk chunk
+                    && chunk.total() != WsProtocolLimits.MAX_SYNC_CHUNKS) {
+                chunkSerializations.incrementAndGet();
+            }
+            return invocation.callRealMethod();
+        }).when(spyMapper).writeValue(any(java.io.OutputStream.class), any());
+        WsBroadcaster broadcaster = new WsBroadcaster(spyMapper);
         WebSocketSession session = mock(WebSocketSession.class);
         when(session.getId()).thenReturn("h5-large-snapshot");
         when(session.getAttributes()).thenReturn(Map.of("client_type", "h5"));
@@ -61,6 +72,7 @@ class LargeSnapshotProtocolTest {
 
         assertThat(finalChunkSent.await(5, TimeUnit.SECONDS)).isTrue();
         verify(session, org.mockito.Mockito.atLeastOnce()).sendMessage(any(TextMessage.class));
+        assertThat(chunkSerializations.get()).isEqualTo(sentFrames.size());
         assertThat(sentFrames)
                 .allSatisfy(frame -> assertThat(frame.getPayload().getBytes(StandardCharsets.UTF_8).length)
                         .isLessThanOrEqualTo(MAX_MESSAGE_BYTES));

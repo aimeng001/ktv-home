@@ -17,6 +17,8 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -86,18 +88,25 @@ public interface ArtistAvatarFaceDetector extends AutoCloseable {
         private static final Logger log = LoggerFactory.getLogger(PythonYuNetFaceDetector.class);
         private static final long DETECT_TIMEOUT_MS = 8_000L;
         private static final long RETRY_COOLDOWN_MS = 10 * 60_000L;
+        private static final long IDLE_SHUTDOWN_MS = 60_000L;
         private static final ObjectMapper MAPPER = new ObjectMapper();
 
         private final List<String> pythonCandidates;
         private final Path scriptPath;
         private final Path modelPath;
         private final ExecutorService readExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        private final ScheduledExecutorService idleScheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "yunet-idle-reaper");
+            thread.setDaemon(true);
+            return thread;
+        });
         private final Object ioLock = new Object();
         private final AtomicBoolean unavailableLogged = new AtomicBoolean(false);
 
         private Process process;
         private DataOutputStream stdin;
         private BufferedReader stdout;
+        private ScheduledFuture<?> idleShutdownTask;
         private volatile boolean closed = false;
         private volatile long disabledUntilMillis = 0L;
 
@@ -149,6 +158,7 @@ public interface ArtistAvatarFaceDetector extends AutoCloseable {
                         destroyProcess();
                         return DetectionResult.unavailable("worker_eof");
                     }
+                    scheduleIdleShutdownLocked();
                     DetectionResult parsed = MAPPER.readValue(line, DetectionResult.class);
                     return parsed != null ? parsed : DetectionResult.unavailable("null_response");
                 } catch (InterruptedException interrupted) {
@@ -192,6 +202,7 @@ public interface ArtistAvatarFaceDetector extends AutoCloseable {
                     this.process = candidate;
                     this.stdin = out;
                     this.stdout = in;
+                    scheduleIdleShutdownLocked();
                     return true;
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
@@ -207,7 +218,29 @@ public interface ArtistAvatarFaceDetector extends AutoCloseable {
             return false;
         }
 
+        private void scheduleIdleShutdownLocked() {
+            if (idleShutdownTask != null) {
+                idleShutdownTask.cancel(false);
+                idleShutdownTask = null;
+            }
+            if (closed || idleScheduler.isShutdown()) {
+                return;
+            }
+            idleShutdownTask = idleScheduler.schedule(() -> {
+                synchronized (ioLock) {
+                    if (process != null) {
+                        log.debug("YuNet 人脸检测进程空闲超过 {}s，已自动退出释放内存", IDLE_SHUTDOWN_MS / 1000L);
+                        destroyProcess();
+                    }
+                }
+            }, IDLE_SHUTDOWN_MS, TimeUnit.MILLISECONDS);
+        }
+
         private void destroyProcess() {
+            if (idleShutdownTask != null) {
+                idleShutdownTask.cancel(false);
+                idleShutdownTask = null;
+            }
             if (stdin != null) {
                 try { stdin.close(); } catch (IOException ignored) {}
                 stdin = null;
@@ -235,6 +268,7 @@ public interface ArtistAvatarFaceDetector extends AutoCloseable {
             synchronized (ioLock) {
                 destroyProcess();
             }
+            idleScheduler.shutdownNow();
             readExecutor.shutdownNow();
         }
     }

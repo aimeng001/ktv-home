@@ -6,6 +6,7 @@ import com.homektv.contract.QueueSnapshot;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
@@ -19,6 +20,15 @@ public final class QueueSnapshotChunker {
 
     public static void stream(String eventType, QueueSnapshot snapshot, ObjectMapper mapper,
                               Consumer<QueueSnapshotChunk> consumer) {
+        streamEncoded(eventType, snapshot, mapper, (chunk, ignored) -> consumer.accept(chunk));
+    }
+
+    /**
+     * Streams snapshot chunks along with their already-serialized UTF-8 wire bytes
+     * so broadcasters can emit each chunk without serializing it a second time.
+     */
+    static void streamEncoded(String eventType, QueueSnapshot snapshot, ObjectMapper mapper,
+                              BiConsumer<QueueSnapshotChunk, byte[]> consumer) {
         if (snapshot == null || snapshot.list() == null) {
             throw new QueueChunkTooLargeException(-1, "队列快照为空");
         }
@@ -28,9 +38,9 @@ public final class QueueSnapshotChunker {
 
         String syncId = UUID.randomUUID().toString();
         QueueSnapshotHeader header = QueueSnapshotHeader.from(snapshot);
-        int emptyEnvelopeBytes = wireBytes(mapper, new QueueSnapshotChunk(eventType, syncId,
+        int emptyEnvelopeBytes = serializeChunk(mapper, new QueueSnapshotChunk(eventType, syncId,
                 WsProtocolLimits.MAX_SYNC_CHUNKS - 1, WsProtocolLimits.MAX_SYNC_CHUNKS, false,
-                header, List.of()), 0);
+                header, List.of()), 0).length;
         List<List<QueueSnapshot.QueueEntry>> pages = new ArrayList<>();
         List<QueueSnapshot.QueueEntry> page = new ArrayList<>();
         int pageBytes = emptyEnvelopeBytes;
@@ -91,27 +101,27 @@ public final class QueueSnapshotChunker {
         for (int index = 0; index < total; index++) {
             QueueSnapshotChunk chunk = new QueueSnapshotChunk(eventType, syncId, index, total,
                     index == total - 1, header, pages.get(index));
-            int bytes = wireBytes(mapper, chunk, index);
-            totalBytes += bytes;
+            byte[] wire = serializeChunk(mapper, chunk, index);
+            totalBytes += wire.length;
             if (totalBytes > WsProtocolLimits.MAX_SNAPSHOT_BYTES) {
                 throw new QueueChunkTooLargeException(index, "队列快照总大小超过上限");
             }
-            consumer.accept(chunk);
+            consumer.accept(chunk, wire);
         }
     }
 
     public static int wireBytes(ObjectMapper mapper, QueueSnapshotChunk chunk) {
-        return wireBytes(mapper, chunk, chunk.index());
+        return serializeChunk(mapper, chunk, chunk.index()).length;
     }
 
-    private static int wireBytes(ObjectMapper mapper, QueueSnapshotChunk chunk, int index) {
+    private static byte[] serializeChunk(ObjectMapper mapper, QueueSnapshotChunk chunk, int index) {
         byte[] bytes = BoundedJson.serialize(mapper, WsEvent.of(WsEvent.SNAPSHOT_CHUNK, chunk),
                 WsProtocolLimits.MAX_MESSAGE_BYTES);
         if (bytes == null) {
             throw new QueueChunkTooLargeException(index,
                     "队列快照分片超过 WebSocket 大小上限");
         }
-        return bytes.length;
+        return bytes;
     }
 
     private static boolean fits(ObjectMapper mapper, String eventType, String syncId,

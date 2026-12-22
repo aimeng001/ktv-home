@@ -281,6 +281,36 @@ class WsBroadcasterTest {
         }
     }
 
+    @Test
+    void broadcastReusesSingleSerializedTextMessageAcrossSessions() throws Exception {
+        ObjectMapper mapper = org.mockito.Mockito.spy(new ObjectMapper());
+        WsBroadcaster broadcaster = new WsBroadcaster(mapper);
+        WebSocketSession h5a = session("h5-a", "h5");
+        WebSocketSession h5b = session("h5-b", "h5");
+        AtomicReference<TextMessage> first = new AtomicReference<>();
+        AtomicReference<TextMessage> second = new AtomicReference<>();
+        CountDownLatch delivered = new CountDownLatch(2);
+        doAnswer(invocation -> {
+            first.set(invocation.getArgument(0));
+            delivered.countDown();
+            return null;
+        }).when(h5a).sendMessage(any(TextMessage.class));
+        doAnswer(invocation -> {
+            second.set(invocation.getArgument(0));
+            delivered.countDown();
+            return null;
+        }).when(h5b).sendMessage(any(TextMessage.class));
+        broadcaster.register(h5a);
+        broadcaster.register(h5b);
+
+        broadcaster.broadcast(WsEvent.of(WsEvent.PLAYER_STATE, Map.of("state", "playing")));
+
+        assertThat(delivered.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(first.get()).isSameAs(second.get());
+        assertThat(first.get().getPayloadLength()).isEqualTo(first.get().asBytes().length);
+        verify(mapper, org.mockito.Mockito.times(1)).writeValue(any(java.io.OutputStream.class), any());
+    }
+
     private static void awaitSessionCount(WsBroadcaster broadcaster, int expected) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
         while (broadcaster.sessionCount() != expected && System.nanoTime() < deadline) {

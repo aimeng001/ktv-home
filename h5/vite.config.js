@@ -1,5 +1,48 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import { gzipSync } from 'node:zlib'
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const PRECOMPRESS_EXT = new Set(['.js', '.mjs', '.css', '.html', '.svg', '.json'])
+const PRECOMPRESS_MIN_BYTES = 1024
+
+function gzipStaticAssetsPlugin() {
+  let outDir = ''
+  const walk = (dir) => {
+    for (const name of readdirSync(dir)) {
+      const fullPath = join(dir, name)
+      const st = statSync(fullPath)
+      if (st.isDirectory()) {
+        walk(fullPath)
+        continue
+      }
+      if (st.size < PRECOMPRESS_MIN_BYTES || name.endsWith('.gz')) continue
+      const dot = name.lastIndexOf('.')
+      if (dot < 0 || !PRECOMPRESS_EXT.has(name.slice(dot).toLowerCase())) continue
+      const raw = readFileSync(fullPath)
+      const gz = gzipSync(raw, { level: 9 })
+      if (gz.length < raw.length) {
+        writeFileSync(fullPath + '.gz', gz)
+      }
+    }
+  }
+  return {
+    name: 'ktv-gzip-precompress',
+    apply: 'build',
+    configResolved(config) {
+      outDir = config.build.outDir
+    },
+    closeBundle() {
+      if (!outDir) return
+      try {
+        walk(outDir)
+      } catch (err) {
+        console.warn('[ktv-gzip-precompress] skipped:', err?.message || err)
+      }
+    }
+  }
+}
 
 const coreCoverageFiles = [
   'src/App.vue',
@@ -26,7 +69,7 @@ const coreProfile = process.env.KTV_TEST_PROFILE === 'core'
 // H5 部署在服务端 /m 路径下；开发时代理 /api 与 /ws 到 Spring Boot
 export default defineConfig({
   base: '/m/',
-  plugins: [vue()],
+  plugins: [vue(), gzipStaticAssetsPlugin()],
   server: {
     port: 5173,
     proxy: {

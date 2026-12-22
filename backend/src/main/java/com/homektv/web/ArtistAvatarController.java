@@ -17,11 +17,16 @@ import org.springframework.web.context.request.WebRequest;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 
 /** Serves only application-owned cached artist avatars. */
 @RestController
 @RequestMapping("/api/artists")
 public class ArtistAvatarController {
+    private static final CacheControl IMMUTABLE_CACHE = CacheControl.maxAge(365, TimeUnit.DAYS).cachePublic().immutable();
+    private static final CacheControl REVALIDATE_CACHE = CacheControl.noCache().cachePublic();
+
     private final ArtistProfileService profiles;
     private final AssetWriter assets;
 
@@ -31,11 +36,17 @@ public class ArtistAvatarController {
     }
 
     public ResponseEntity<Resource> avatar(String key) {
-        return avatar(key, null);
+        return avatar(key, null, null);
+    }
+
+    public ResponseEntity<Resource> avatar(String key, WebRequest request) {
+        return avatar(key, null, request);
     }
 
     @GetMapping("/avatar")
-    public ResponseEntity<Resource> avatar(@RequestParam String key, WebRequest request) {
+    public ResponseEntity<Resource> avatar(@RequestParam String key,
+                                           @RequestParam(required = false) String v,
+                                           WebRequest request) {
         ArtistProfileService.Profile profile = profiles.find(key).orElse(null);
         if (profile == null || profile.avatarPath() == null || profile.avatarPath().isBlank()) {
             return ResponseEntity.notFound().build();
@@ -45,7 +56,8 @@ public class ArtistAvatarController {
             return ResponseEntity.notFound().build();
         }
         String etag = buildEtag(profile.avatarPath(), file);
-        CacheControl cacheControl = CacheControl.noCache().cachePublic();
+        boolean versioned = v != null && !v.isBlank();
+        CacheControl cacheControl = versioned ? IMMUTABLE_CACHE : REVALIDATE_CACHE;
         if (request != null && request.checkNotModified(etag)) {
             return ResponseEntity.status(HttpStatus.NOT_MODIFIED)
                     .eTag(etag)
@@ -74,10 +86,17 @@ public class ArtistAvatarController {
     }
 
     private static MediaType mediaType(Path file) {
-        try {
-            String detected = Files.probeContentType(file);
-            if (detected != null) return MediaType.parseMediaType(detected);
-        } catch (Exception ignored) {}
-        return MediaType.IMAGE_JPEG;
+        String name = file.getFileName() == null ? "" : file.getFileName().toString().toLowerCase(Locale.ROOT);
+        int dot = name.lastIndexOf('.');
+        String ext = dot >= 0 ? name.substring(dot + 1) : "";
+        return switch (ext) {
+            case "png" -> MediaType.IMAGE_PNG;
+            case "webp" -> MediaType.parseMediaType("image/webp");
+            case "gif" -> MediaType.IMAGE_GIF;
+            case "bmp" -> MediaType.parseMediaType("image/bmp");
+            case "svg" -> MediaType.parseMediaType("image/svg+xml");
+            case "jpg", "jpeg" -> MediaType.IMAGE_JPEG;
+            default -> MediaType.IMAGE_JPEG;
+        };
     }
 }

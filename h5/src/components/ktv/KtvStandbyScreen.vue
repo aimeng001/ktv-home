@@ -44,8 +44,8 @@
 
 <script setup>
 import { computed } from 'vue'
-import bgDashboard from '../../assets/ktv/ktv_dashboard_background_iktv50.png'
-import defaultBanner from '../../assets/ktv/home_ktv_tv_banner.png'
+import bgDashboard from '../../assets/ktv/ktv_dashboard_background_iktv50.webp'
+import defaultBanner from '../../assets/ktv/home_ktv_tv_banner.webp'
 
 const props = defineProps({
   standbyLogoUrl: { type: String, default: '' },

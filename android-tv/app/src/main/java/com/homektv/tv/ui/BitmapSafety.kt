@@ -12,6 +12,7 @@ internal object BitmapSafety {
         bytes: ByteArray,
         maxDimension: Int = 1_024,
         maxPixels: Long = 4L * 1024L * 1024L,
+        preferredConfig: Bitmap.Config = Bitmap.Config.ARGB_8888,
         decodeByteArray: (ByteArray, Int, Int, BitmapFactory.Options?) -> Bitmap? = { b, off, len, opts ->
             BitmapFactory.decodeByteArray(b, off, len, opts)
         },
@@ -24,7 +25,7 @@ internal object BitmapSafety {
 
             val options = BitmapFactory.Options().apply {
                 inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension, maxPixels)
-                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inPreferredConfig = preferredConfig
                 inScaled = false
             }
             val bitmap = decodeByteArray(bytes, 0, bytes.size, options) ?: return null

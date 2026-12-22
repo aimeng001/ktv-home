@@ -116,7 +116,7 @@ public class AppProperties {
     }
 
     public static class Scan {
-        private boolean onStartup = true;
+        private boolean onStartup = false;
         private int scheduleMinutes = 0;
         private MissingGuard missingGuard = new MissingGuard();
         private FastProbe fastProbe = new FastProbe();

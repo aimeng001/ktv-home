@@ -1,4 +1,7 @@
 spring:
+  threads:
+    virtual:
+      enabled: true
   task:
     scheduling:
       pool:
@@ -73,7 +76,7 @@ app:
     fallback-enabled: ${KTV_ARTIST_AVATAR_FALLBACK_ENABLED:true}
     fallback-daily-limit: ${KTV_ARTIST_AVATAR_FALLBACK_DAILY_LIMIT:2000}
   scan:
-    on-startup: ${KTV_SCAN_ON_STARTUP:true}
+    on-startup: ${KTV_SCAN_ON_STARTUP:false}
     schedule-minutes: ${KTV_SCAN_SCHEDULE_MINUTES:0}
     fast-probe:
       enabled: ${KTV_SCAN_FAST_PROBE_ENABLED:true}

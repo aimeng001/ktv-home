@@ -75,6 +75,7 @@ import com.homektv.library.TranscodeHardwareService;
 public class StreamController {
 
     private static final int BUF = 256 * 1024;
+    private static final ThreadLocal<byte[]> STREAM_BUFFER = ThreadLocal.withInitial(() -> new byte[BUF]);
     private static final double MAX_TRANSCODE_START_SECONDS = 24 * 60 * 60;
     private static final int MAX_STREAM_FILE_CACHE_ENTRIES = 256;
     private static final long STREAM_FILE_CACHE_TTL_NANOS = 30_000_000_000L;
@@ -310,18 +311,19 @@ public class StreamController {
         SongFile sf = null;
         Path safePath = null;
         File file = null;
+        long cachedFileSize = -1L;
+        long cachedLastModified = -1L;
         if (canUseMetadataCache) {
             ResolvedStreamEntry cached = resolvedStreamCache.get(fileId);
             if (cached != null) {
                 long now = System.nanoTime();
-                File cachedFile = cached.safePath().toFile();
-                if (now < cached.expiresAtNanos()
-                        && cachedFile.isFile()
-                        && cachedFile.length() == cached.fileSize()
-                        && cachedFile.lastModified() == cached.lastModifiedMillis()) {
+                if (now < cached.expiresAtNanos()) {
+                    // Trust verified metadata within TTL to avoid 3x VFS/SMB stat calls on every Range request.
                     sf = cached.songFile();
                     safePath = cached.safePath();
-                    file = cachedFile;
+                    file = cached.safePath().toFile();
+                    cachedFileSize = cached.fileSize();
+                    cachedLastModified = cached.lastModifiedMillis();
                 } else {
                     resolvedStreamCache.remove(fileId, cached);
                 }
@@ -349,9 +351,11 @@ public class StreamController {
             if (!file.exists() || !file.isFile()) {
                 return ResponseEntity.notFound().build();
             }
+            cachedFileSize = file.length();
+            cachedLastModified = file.lastModified();
             if (canUseMetadataCache) {
                 resolvedStreamCache.put(fileId, new ResolvedStreamEntry(
-                        sf, safePath, file.length(), file.lastModified(),
+                        sf, safePath, cachedFileSize, cachedLastModified,
                         System.nanoTime() + STREAM_FILE_CACHE_TTL_NANOS));
             }
         }
@@ -389,7 +393,7 @@ public class StreamController {
         }
 
         // 2. 99% 普通格式快路径：继续走 RandomAccessFile HTTP Range 流
-        return serveStaticRangeStream(file, sf, rangeHeader, request, isHead);
+        return serveStaticRangeStream(file, sf, cachedFileSize, cachedLastModified, rangeHeader, request, isHead);
     }
 
     static boolean shouldCopyVideo(SongFile sf, boolean forceTranscode, boolean effectiveMerge, Integer audioTrack, boolean softVideo) {
@@ -560,9 +564,10 @@ public class StreamController {
     }
 
     private ResponseEntity<StreamingResponseBody> serveStaticRangeStream(
-            File file, SongFile sf, String rangeHeader, HttpServletRequest request, boolean isHead) {
-        long length = file.length();
-        long lastModified = file.lastModified();
+            File file, SongFile sf, long knownLength, long knownLastModified,
+            String rangeHeader, HttpServletRequest request, boolean isHead) {
+        long length = knownLength >= 0L ? knownLength : file.length();
+        long lastModified = knownLastModified >= 0L ? knownLastModified : file.lastModified();
         String weakEtag = "W/\"" + sf.getId() + "-" + length + "-" + lastModified + "\"";
         MediaType contentType = mediaTypeFor(sf.getFormat(), file.getName());
 
@@ -577,7 +582,7 @@ public class StreamController {
             if (isHead) {
                 return response.build();
             }
-            return streamWithMediaLease(response, writeRegion(file, 0, length), request);
+            return streamWithMediaLease(response, writeRegion(sf.getId(), file, 0, length), request);
         }
 
         // 有 Range：解析首个区间，返回 206 Partial Content
@@ -608,7 +613,7 @@ public class StreamController {
         if (isHead) {
             return response.build();
         }
-        return streamWithMediaLease(response, writeRegion(file, start, count), request);
+        return streamWithMediaLease(response, writeRegion(sf.getId(), file, start, count), request);
     }
 
     private ResponseEntity<StreamingResponseBody> streamWithMediaLease(
@@ -666,11 +671,11 @@ public class StreamController {
      * @return StreamingResponseBody 回调
      *         StreamingResponseBody callback
      */
-    private StreamingResponseBody writeRegion(File file, long offset, long count) {
+    private StreamingResponseBody writeRegion(Long fileId, File file, long offset, long count) {
         return out -> {
             try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
                 raf.seek(offset);
-                byte[] buf = new byte[BUF];
+                byte[] buf = STREAM_BUFFER.get();
                 long remaining = count;
                 while (remaining > 0) {
                     int toRead = (int) Math.min(buf.length, remaining);
@@ -680,6 +685,11 @@ public class StreamController {
                     remaining -= read;
                 }
                 out.flush();
+            } catch (java.io.FileNotFoundException missing) {
+                if (fileId != null) {
+                    resolvedStreamCache.remove(fileId);
+                }
+                throw missing;
             }
         };
     }

@@ -30,7 +30,11 @@ public class ArtistProfileService {
     private static final int AVATAR_KEY_CACHE_CAPACITY = 4096;
     private static final long AVATAR_KEY_CACHE_TTL_NANOS = 30_000_000_000L;
 
-    private record CachedAvatarKey(boolean cached, long expiresAtNanos) {}
+    private static final int PROFILE_CACHE_CAPACITY = 2048;
+    private static final long PROFILE_CACHE_TTL_NANOS = 60_000_000_000L;
+
+    private record CachedAvatarKey(boolean cached, String version, long expiresAtNanos) {}
+    private record CachedProfile(Optional<Profile> profile, long expiresAtNanos) {}
 
     private final JdbcTemplate jdbc;
     private final ArtistDirectoryProjectionService directoryProjection;
@@ -43,6 +47,13 @@ public class ArtistProfileService {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, CachedAvatarKey> eldest) {
                     return size() > AVATAR_KEY_CACHE_CAPACITY;
+                }
+            });
+    private final Map<String, CachedProfile> profileCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CachedProfile> eldest) {
+                    return size() > PROFILE_CACHE_CAPACITY;
                 }
             });
 
@@ -207,6 +218,11 @@ public class ArtistProfileService {
 
     public Optional<Profile> find(String artistKey) {
         if (artistKey == null || artistKey.isBlank()) return Optional.empty();
+        long now = System.nanoTime();
+        CachedProfile cached = profileCache.get(artistKey);
+        if (cached != null && now < cached.expiresAtNanos()) {
+            return cached.profile();
+        }
         List<Profile> rows = jdbc.query("""
                 SELECT artist_key, display_name, artist_kind, avatar_path,
                        avatar_provider, avatar_external_id, avatar_status
@@ -216,7 +232,9 @@ public class ArtistProfileService {
                 rs.getString("artist_kind"), rs.getString("avatar_path"),
                 rs.getString("avatar_provider"), rs.getString("avatar_external_id"),
                 rs.getString("avatar_status")), artistKey);
-        return rows.stream().findFirst();
+        Optional<Profile> found = rows.stream().findFirst();
+        profileCache.put(artistKey, new CachedProfile(found, now + PROFILE_CACHE_TTL_NANOS));
+        return found;
     }
 
     @Transactional
@@ -464,6 +482,7 @@ public class ArtistProfileService {
             }
             if (resetCount > 0) {
                 avatarKeyCache.clear();
+                profileCache.clear();
                 log.info("reset {} stale READY artist avatar(s) with missing cache files", resetCount);
             }
             return resetCount;
@@ -785,23 +804,29 @@ public class ArtistProfileService {
     private void evictCachedAvatarKey(String artistKey) {
         if (artistKey != null && !artistKey.isBlank()) {
             avatarKeyCache.remove(artistKey);
+            profileCache.remove(artistKey);
         }
     }
 
     public Optional<java.util.Set<String>> findCachedAvatarKeys(Collection<String> artistKeys) {
-        if (artistKeys == null || artistKeys.isEmpty()) return Optional.of(java.util.Set.of());
+        return findCachedAvatarVersions(artistKeys).map(Map::keySet);
+    }
+
+    /** Returns artistKey -> version token (empty string when version metadata is unavailable). */
+    public Optional<Map<String, String>> findCachedAvatarVersions(Collection<String> artistKeys) {
+        if (artistKeys == null || artistKeys.isEmpty()) return Optional.of(Map.of());
         List<String> keys = artistKeys.stream()
                 .filter(k -> k != null && !k.isBlank())
                 .distinct()
                 .toList();
-        if (keys.isEmpty()) return Optional.of(java.util.Set.of());
+        if (keys.isEmpty()) return Optional.of(Map.of());
         long now = System.nanoTime();
-        java.util.Set<String> cached = new java.util.HashSet<>();
+        Map<String, String> cached = new java.util.HashMap<>();
         java.util.List<String> keysToQuery = new java.util.ArrayList<>();
         for (String key : keys) {
             CachedAvatarKey entry = avatarKeyCache.get(key);
             if (entry != null && now < entry.expiresAtNanos()) {
-                if (entry.cached()) cached.add(key);
+                if (entry.cached()) cached.put(key, entry.version());
             } else {
                 keysToQuery.add(key);
             }
@@ -810,24 +835,36 @@ public class ArtistProfileService {
             return Optional.of(cached);
         }
         try {
-            java.util.Set<String> freshlyCached = new java.util.HashSet<>();
+            Map<String, String> freshlyCached = new java.util.HashMap<>();
             for (int start = 0; start < keysToQuery.size(); start += PROFILE_PAGE_SIZE) {
                 List<String> batch = keysToQuery.subList(start, Math.min(keysToQuery.size(), start + PROFILE_PAGE_SIZE));
                 String placeholders = String.join(",", java.util.Collections.nCopies(batch.size(), "?"));
                 jdbc.query(
-                        "SELECT artist_key FROM artist_profiles WHERE artist_key IN (" + placeholders
+                        "SELECT artist_key, avatar_path, avatar_crop_version FROM artist_profiles WHERE artist_key IN (" + placeholders
                                 + ") AND avatar_path IS NOT NULL AND trim(avatar_path) <> ''",
                         rs -> {
                             String key = rs.getString("artist_key");
-                            if (key != null && !key.isBlank()) freshlyCached.add(key);
+                            if (key != null && !key.isBlank()) {
+                                String version = "";
+                                try {
+                                    String avatarPath = rs.getString("avatar_path");
+                                    int cropVersion = rs.getInt("avatar_crop_version");
+                                    String token = ArtistAvatarUrl.versionToken(avatarPath, cropVersion);
+                                    if (token != null) version = token;
+                                } catch (java.sql.SQLException ignored) {
+                                    // Legacy mock ResultSets may only expose artist_key.
+                                }
+                                freshlyCached.put(key, version);
+                            }
                         },
                         batch.toArray());
             }
             long expiresAt = System.nanoTime() + AVATAR_KEY_CACHE_TTL_NANOS;
             for (String key : keysToQuery) {
-                boolean hasAvatar = freshlyCached.contains(key);
-                avatarKeyCache.put(key, new CachedAvatarKey(hasAvatar, expiresAt));
-                if (hasAvatar) cached.add(key);
+                String version = freshlyCached.get(key);
+                boolean hasAvatar = version != null;
+                avatarKeyCache.put(key, new CachedAvatarKey(hasAvatar, hasAvatar ? version : "", expiresAt));
+                if (hasAvatar) cached.put(key, version);
             }
             return Optional.of(cached);
         } catch (DataAccessException failure) {
@@ -846,14 +883,20 @@ public class ArtistProfileService {
                 .distinct()
                 .toList();
         if (keys.isEmpty()) return songs;
-        Optional<java.util.Set<String>> cachedOpt = findCachedAvatarKeys(keys);
+        Optional<Map<String, String>> cachedOpt = findCachedAvatarVersions(keys);
         if (cachedOpt.isEmpty()) return songs;
-        java.util.Set<String> cached = cachedOpt.get();
+        Map<String, String> cached = cachedOpt.get();
         return songs.stream()
                 .map(dto -> {
                     if (dto == null || dto.artistAvatarUrl() == null || dto.artistAvatarUrl().isBlank()) return dto;
                     String key = ArtistAvatarUrl.primaryArtistKey(dto.artist());
-                    if (key != null && cached.contains(key)) return dto;
+                    if (key != null && cached.containsKey(key)) {
+                        String version = cached.get(key);
+                        if (version != null && !version.isEmpty()) {
+                            return dto.withArtistAvatarUrl(ArtistAvatarUrl.forKey(key, version));
+                        }
+                        return dto;
+                    }
                     return dto.withArtistAvatarUrl(null);
                 })
                 .toList();
@@ -864,9 +907,14 @@ public class ArtistProfileService {
         if (detail == null || detail.artistAvatarUrl() == null || detail.artistAvatarUrl().isBlank()) return detail;
         String key = ArtistAvatarUrl.primaryArtistKey(detail.artist());
         if (key == null) return detail.withArtistAvatarUrl(null);
-        Optional<java.util.Set<String>> cachedOpt = findCachedAvatarKeys(List.of(key));
+        Optional<Map<String, String>> cachedOpt = findCachedAvatarVersions(List.of(key));
         if (cachedOpt.isEmpty()) return detail;
-        return cachedOpt.get().contains(key) ? detail : detail.withArtistAvatarUrl(null);
+        Map<String, String> cached = cachedOpt.get();
+        if (!cached.containsKey(key)) return detail.withArtistAvatarUrl(null);
+        String version = cached.get(key);
+        return (version != null && !version.isEmpty())
+                ? detail.withArtistAvatarUrl(ArtistAvatarUrl.forKey(key, version))
+                : detail;
     }
 
     /** Batch-resolves verified artist avatar URLs keyed by artistKey for arbitrary song credits. */
@@ -883,13 +931,16 @@ public class ArtistProfileService {
             }
         }
         if (keys.isEmpty()) return Map.of();
-        Optional<java.util.Set<String>> cachedOpt = findCachedAvatarKeys(keys);
-        java.util.Set<String> cached = cachedOpt.orElse(null);
+        Optional<Map<String, String>> cachedOpt = findCachedAvatarVersions(keys);
+        Map<String, String> cached = cachedOpt.orElse(null);
         Map<String, String> out = new LinkedHashMap<>();
         for (var entry : keyByCredit.entrySet()) {
             String key = entry.getValue();
-            if (cached == null || cached.contains(key)) {
+            if (cached == null) {
                 out.put(entry.getKey(), ArtistAvatarUrl.forKey(key));
+            } else if (cached.containsKey(key)) {
+                String version = cached.get(key);
+                out.put(entry.getKey(), ArtistAvatarUrl.forKey(key, version));
             }
         }
         return out;

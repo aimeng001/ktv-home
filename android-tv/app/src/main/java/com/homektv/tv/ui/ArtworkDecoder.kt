@@ -6,12 +6,13 @@ import android.graphics.BitmapFactory
 internal enum class ArtworkProfile(
     val maxDimension: Int,
     val maxPixels: Long,
+    val preferredConfig: Bitmap.Config = Bitmap.Config.ARGB_8888,
 ) {
-    COVER(maxDimension = 1_024, maxPixels = 4L * 1024L * 1024L),
+    COVER(maxDimension = 1_024, maxPixels = 4L * 1024L * 1024L, preferredConfig = Bitmap.Config.RGB_565),
     LOGO(maxDimension = 1_024, maxPixels = 4L * 1024L * 1024L),
     QR(maxDimension = 1_080, maxPixels = 4L * 1024L * 1024L),
-    AVATAR(maxDimension = 256, maxPixels = 256L * 256L),
-    PLAYLIST(maxDimension = 320, maxPixels = 1_000_000L),
+    AVATAR(maxDimension = 256, maxPixels = 256L * 256L, preferredConfig = Bitmap.Config.RGB_565),
+    PLAYLIST(maxDimension = 320, maxPixels = 1_000_000L, preferredConfig = Bitmap.Config.RGB_565),
 }
 
 /** Single bounded entry point for all server-provided artwork. */
@@ -26,6 +27,7 @@ internal object ArtworkDecoder {
             bytes = bytes,
             maxDimension = profile.maxDimension,
             maxPixels = profile.maxPixels,
+            preferredConfig = profile.preferredConfig,
             decodeByteArray = decodeByteArray,
         ) ?: return null
         if (profile != ArtworkProfile.AVATAR) {

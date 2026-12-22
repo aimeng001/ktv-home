@@ -5,13 +5,12 @@ import com.homektv.domain.Song;
 import com.homektv.repo.SongRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 
 import javax.sql.DataSource;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Dynamic intent-routed PostgreSQL query engine for public song search.
@@ -26,6 +25,33 @@ public class SongSearchQueryRepository {
     private static final int MAX_BRANCH_CAP = 2000;
     private static final int MIN_TRGM_CAP = 600;
     private static final int MAX_TRGM_CAP = 2500;
+    private static final String SONG_SELECT_COLUMNS = """
+            SELECT s.id, s.catalog_number, s.title, s.artist, s.artist_gender,
+                   s.media_type, s.has_vocal_track, s.duration_ms, s.lyric_type,
+                   s.cover_path, s.play_count, s.title_py, s.title_init,
+                   s.artist_py, s.artist_init, s.vocal_form, s.ai_vocal_form
+            """;
+    private static final RowMapper<Song> SONG_ROW_MAPPER = (rs, rowNum) -> {
+        Song song = new Song();
+        song.setId(rs.getLong("id"));
+        song.setCatalogNumber(rs.getString("catalog_number"));
+        song.setTitle(rs.getString("title"));
+        song.setArtist(rs.getString("artist"));
+        song.setArtistGender(rs.getString("artist_gender"));
+        song.setMediaType(rs.getString("media_type"));
+        song.setHasVocalTrack(rs.getBoolean("has_vocal_track"));
+        song.setDurationMs(rs.getInt("duration_ms"));
+        song.setLyricType(rs.getString("lyric_type"));
+        song.setCoverPath(rs.getString("cover_path"));
+        song.setPlayCount(rs.getInt("play_count"));
+        song.setTitlePy(rs.getString("title_py"));
+        song.setTitleInit(rs.getString("title_init"));
+        song.setArtistPy(rs.getString("artist_py"));
+        song.setArtistInit(rs.getString("artist_init"));
+        song.setVocalForm(rs.getString("vocal_form"));
+        song.setAiVocalForm(rs.getString("ai_vocal_form"));
+        return song;
+    };
 
     private final JdbcTemplate jdbc;
     private final SongRepository songRepo;
@@ -72,24 +98,8 @@ public class SongSearchQueryRepository {
                     safeMediaType, safeSize, offset, branchCap, trgmCap, params);
         }
 
-        List<Long> orderedIds = jdbc.queryForList(sql, Long.class, params.toArray());
-        return hydrateOrderedSongs(orderedIds);
-    }
-
-    private List<Song> hydrateOrderedSongs(List<Long> orderedIds) {
-        if (orderedIds == null || orderedIds.isEmpty()) {
-            return List.of();
-        }
-        Map<Long, Song> byId = new LinkedHashMap<>(orderedIds.size() * 2);
-        songRepo.findAllById(orderedIds).forEach(song -> byId.put(song.getId(), song));
-        List<Song> ordered = new ArrayList<>(orderedIds.size());
-        for (Long id : orderedIds) {
-            Song song = byId.get(id);
-            if (song != null) {
-                ordered.add(song);
-            }
-        }
-        return ordered;
+        List<Song> results = jdbc.query(sql, SONG_ROW_MAPPER, params.toArray());
+        return results == null ? List.of() : results;
     }
 
     private String buildSingleInitialSql(String rawKw, String kw, String likeKw, String mediaType,
@@ -164,7 +174,7 @@ public class SongSearchQueryRepository {
                     ) c
                     GROUP BY song_id
                 )
-                SELECT s.id
+                """ + SONG_SELECT_COLUMNS + """
                 FROM unique_candidates c
                 JOIN songs s ON s.id = c.song_id
                 ORDER BY
@@ -312,7 +322,7 @@ public class SongSearchQueryRepository {
                     ) combined
                     GROUP BY song_id
                 )
-                SELECT s.id
+                """ + SONG_SELECT_COLUMNS + """
                 FROM candidate_ids c
                 JOIN songs s ON s.id = c.song_id
                 ORDER BY
@@ -450,7 +460,7 @@ public class SongSearchQueryRepository {
         sql.append("""
                     ) raw_candidates
                 )
-                SELECT s.id
+                """ + SONG_SELECT_COLUMNS + """
                 FROM candidate_ids c
                 JOIN songs s ON s.id = c.song_id
                 ORDER BY

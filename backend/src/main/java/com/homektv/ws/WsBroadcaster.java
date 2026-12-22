@@ -12,7 +12,6 @@ import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -48,7 +47,7 @@ public class WsBroadcaster {
     private static final ThreadPoolExecutor ACTIVE_PLAYER_SENDERS = createSenderPool(
             2, 64, "ktv-ws-player-sender-");
     private static final ThreadPoolExecutor OBSERVER_SENDERS = createSenderPool(
-            16, 256, "ktv-ws-observer-sender-");
+            4, 256, "ktv-ws-observer-sender-");
 
     private final Map<String, WebSocketSession> sessions = new ConcurrentHashMap<>();
     private final Map<String, SessionOutboundQueue> outboundQueues = new ConcurrentHashMap<>();
@@ -248,28 +247,23 @@ public class WsBroadcaster {
 
     private OutboundBatch prepareOutbound(WsEvent event) {
         if (event != null && event.payload() instanceof com.homektv.contract.QueueSnapshot snapshot) {
-            return prepareSnapshot(event.type(), snapshot);
+            return prepareSnapshot(event, snapshot);
         }
-        String json = serializeWithinBudget(event);
-        if (json == null) return null;
-        return OutboundBatch.of(json, event != null && WsEvent.PROGRESS.equals(event.type()));
+        TextMessage message = serializeWithinBudget(event);
+        if (message == null) return null;
+        return OutboundBatch.of(message, event != null && WsEvent.PROGRESS.equals(event.type()));
     }
 
-    private OutboundBatch prepareSnapshot(String eventType, com.homektv.contract.QueueSnapshot snapshot) {
-        String legacy = serializeWithinBudget(WsEvent.of(eventType, snapshot));
+    private OutboundBatch prepareSnapshot(WsEvent event, com.homektv.contract.QueueSnapshot snapshot) {
+        TextMessage legacy = serializeWithinBudget(event);
         if (legacy != null) return OutboundBatch.of(legacy, false);
 
-        List<String> frames = new ArrayList<>();
+        List<TextMessage> frames = new ArrayList<>();
         long[] byteCount = {0L};
         try {
-            QueueSnapshotChunker.stream(eventType, snapshot, mapper, chunk -> {
-                String json = serializeWithinBudget(WsEvent.of(WsEvent.SNAPSHOT_CHUNK, chunk));
-                if (json == null) {
-                    throw new QueueChunkTooLargeException(chunk.index(),
-                            "队列快照分片超过 WebSocket 大小上限");
-                }
-                frames.add(json);
-                byteCount[0] += json.getBytes(StandardCharsets.UTF_8).length;
+            QueueSnapshotChunker.streamEncoded(event.type(), snapshot, mapper, (chunk, wireBytes) -> {
+                frames.add(new TextMessage(wireBytes));
+                byteCount[0] += wireBytes.length;
             });
             return new OutboundBatch(frames, byteCount[0], false);
         } catch (QueueChunkTooLargeException exception) {
@@ -346,8 +340,10 @@ public class WsBroadcaster {
             thread.setDaemon(true);
             return thread;
         };
-        return new ThreadPoolExecutor(workerCount, workerCount, 0L, TimeUnit.MILLISECONDS,
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(workerCount, workerCount, 60L, TimeUnit.SECONDS,
                 new ArrayBlockingQueue<>(queuedSessions), factory, new ThreadPoolExecutor.AbortPolicy());
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
     }
 
     private ThreadPoolExecutor senderPoolFor(WebSocketSession session) {
@@ -361,13 +357,13 @@ public class WsBroadcaster {
         return sessions.get(session.getId()) == session;
     }
 
-    private record OutboundBatch(List<String> frames, long byteCount, boolean progress) {
+    private record OutboundBatch(List<TextMessage> frames, long byteCount, boolean progress) {
         private OutboundBatch {
             frames = List.copyOf(frames);
         }
 
-        private static OutboundBatch of(String json, boolean progress) {
-            return new OutboundBatch(List.of(json), json.getBytes(StandardCharsets.UTF_8).length, progress);
+        private static OutboundBatch of(TextMessage message, boolean progress) {
+            return new OutboundBatch(List.of(message), message.getPayloadLength(), progress);
         }
 
         private int frameCount() {
@@ -450,7 +446,7 @@ public class WsBroadcaster {
                 }
 
                 try {
-                    for (String frame : batch.frames()) {
+                    for (TextMessage frame : batch.frames()) {
                         if (!isCurrentSession(session) || !session.isOpen()) return;
                         sendFrame(frame);
                     }
@@ -461,7 +457,7 @@ public class WsBroadcaster {
             }
         }
 
-        private void sendFrame(String frame) throws Exception {
+        private void sendFrame(TextMessage frame) throws Exception {
             if (!isCurrentSession(session) || !session.isOpen()) return;
             ScheduledFuture<?> timeout = SEND_TIMEOUTS.schedule(
                     () -> removeFailedSession(session,
@@ -471,7 +467,7 @@ public class WsBroadcaster {
             try {
                 synchronized (session) {
                     if (!isCurrentSession(session) || !session.isOpen()) return;
-                    session.sendMessage(new TextMessage(frame));
+                    session.sendMessage(frame);
                 }
             } finally {
                 timeout.cancel(false);
@@ -490,11 +486,11 @@ public class WsBroadcaster {
         }
     }
 
-    private String serializeWithinBudget(WsEvent event) {
+    private TextMessage serializeWithinBudget(WsEvent event) {
         try {
             byte[] bytes = BoundedJson.serialize(mapper, event, WsProtocolLimits.MAX_MESSAGE_BYTES);
             if (bytes == null) return null;
-            return new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            return new TextMessage(bytes);
         } catch (Exception e) {
             log.warn("事件序列化失败: {}", e.getMessage());
             return null;

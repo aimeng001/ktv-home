@@ -4,6 +4,13 @@ set -eu
 PUID="${PUID:-}"
 PGID="${PGID:-}"
 
+# Prefer extracted Spring Boot layout (avoids NestedJar overhead and speeds up cold start).
+if [ -f /app/extracted/home-ktv-server.jar ]; then
+    JAVA_TARGET="/app/extracted/home-ktv-server.jar"
+else
+    JAVA_TARGET="/app/app.jar"
+fi
+
 # If root execution is explicitly requested:
 if [ "$PUID" = "0" ] || [ "$PUID" = "root" ]; then
     for directory in /data /music; do
@@ -11,7 +18,7 @@ if [ "$PUID" = "0" ] || [ "$PUID" = "root" ]; then
             chown -R 0:0 "$directory" 2>/dev/null || true
         fi
     done
-    exec java -jar /app/app.jar
+    exec java -jar "$JAVA_TARGET"
 fi
 
 # Dynamically adjust UID/GID of the ktv user if PUID/PGID are supplied
@@ -44,5 +51,5 @@ for directory in /data /music; do
     fi
 done
 
-exec su-exec "$RUN_UID:$RUN_GID" java -jar /app/app.jar
+exec su-exec "$RUN_UID:$RUN_GID" java -jar "$JAVA_TARGET"
 

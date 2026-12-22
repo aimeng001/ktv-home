@@ -60,6 +60,17 @@ class ArtistAvatarControllerTest {
         assertThat(fallbackResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(fallbackResponse.getHeaders().getContentType()).isEqualTo(MediaType.IMAGE_JPEG);
         assertThat(pngResponse.getHeaders().getCacheControl()).contains("public");
+
+        Path webp = Files.write(tempDir.resolve("artist.webp"), new byte[]{7, 8, 9});
+        when(profiles.find("webp-key")).thenReturn(Optional.of(profile("avatars/artist.webp")));
+        when(assets.readableCachePath("avatars/artist.webp")).thenReturn(Optional.of(webp));
+        var versionedWebp = controller.avatar("webp-key", "abc123", null);
+        assertThat(versionedWebp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(versionedWebp.getHeaders().getContentType()).isEqualTo(MediaType.parseMediaType("image/webp"));
+        assertThat(versionedWebp.getHeaders().getCacheControl())
+                .contains("public")
+                .contains("max-age=31536000")
+                .contains("immutable");
     }
 
     private static ArtistProfileService.Profile profile(String avatarPath) {

@@ -78,7 +78,10 @@ RUN if [ -n "$APK_MIRROR" ]; then \
 COPY --from=build /build/target/home-ktv-server.jar app.jar
 COPY backend/src/main/resources/vision/ /app/vision/
 COPY backend/docker-entrypoint.sh /usr/local/bin/home-ktv-entrypoint
-RUN chmod 0555 /usr/local/bin/home-ktv-entrypoint && chmod 0444 /app/vision/*
+RUN chmod 0555 /usr/local/bin/home-ktv-entrypoint && chmod 0444 /app/vision/* \
+    && java -Djarmode=tools -jar /app/app.jar extract --destination /app/extracted \
+    && rm -f /app/app.jar \
+    && chown -R ktv:ktv /app/extracted
 
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/home-ktv-entrypoint"]

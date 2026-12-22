@@ -7,6 +7,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /** Builds the live pipe command while keeping HTTP admission and process ownership elsewhere. */
 final class LiveTranscodeCommandBuilder {
@@ -14,6 +15,13 @@ final class LiveTranscodeCommandBuilder {
     static final int MAX_LIVE_TRANSCODE_THREADS = 4;
     static final String DEFAULT_PROBE_SIZE = "2097152";
     static final String DEFAULT_ANALYZE_DURATION = "1500000";
+    static final String FAST_PROBE_SIZE = "524288";
+    static final String FAST_ANALYZE_DURATION = "500000";
+    private static final int MAX_OUTPUT_WIDTH = 1920;
+    private static final int MAX_OUTPUT_HEIGHT = 1080;
+    private static final Set<String> VAAPI_DECODE_SAFE_CODECS = Set.of(
+            "h264", "avc1", "h.264", "hevc", "h265", "h.265", "mpeg2video", "vp8", "vp9"
+    );
     static final String LIVE_SCALE_EVEN_FILTER =
             "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2";
 
@@ -62,6 +70,12 @@ final class LiveTranscodeCommandBuilder {
                 && hardwareStatus.supportedCodecs().contains("h264");
         boolean useVaapi = useHardware && "vaapi".equals(hardwareStatus.acceleration());
         boolean useRkmpp = useHardware && "rkmpp".equals(hardwareStatus.acceleration());
+        boolean hasVaapiDevice = useVaapi && hardwareStatus.device() != null && !hardwareStatus.device().isBlank();
+        boolean fullVaapiPipeline = hasVaapiDevice && supportsVaapiFullPipeline(songFile);
+        boolean hasKnownMetadata = songFile != null
+                && isKnownField(songFile.getFormat())
+                && isKnownField(songFile.getVideoCodec())
+                && isKnownField(songFile.getAudioCodec());
 
         List<String> command = new ArrayList<>();
         command.add(ffmpegPath);
@@ -69,10 +83,17 @@ final class LiveTranscodeCommandBuilder {
         command.add("-loglevel");
         command.add("error");
         command.add("-probesize");
-        command.add(DEFAULT_PROBE_SIZE);
+        command.add(hasKnownMetadata ? FAST_PROBE_SIZE : DEFAULT_PROBE_SIZE);
         command.add("-analyzeduration");
-        command.add(DEFAULT_ANALYZE_DURATION);
-        if (useVaapi && hardwareStatus.device() != null && !hardwareStatus.device().isBlank()) {
+        command.add(hasKnownMetadata ? FAST_ANALYZE_DURATION : DEFAULT_ANALYZE_DURATION);
+        if (fullVaapiPipeline) {
+            command.add("-hwaccel");
+            command.add("vaapi");
+            command.add("-hwaccel_device");
+            command.add(hardwareStatus.device());
+            command.add("-hwaccel_output_format");
+            command.add("vaapi");
+        } else if (hasVaapiDevice) {
             command.add("-vaapi_device");
             command.add(hardwareStatus.device());
         }
@@ -84,6 +105,7 @@ final class LiveTranscodeCommandBuilder {
         command.add(source.getAbsolutePath());
 
         boolean shouldMerge = mergeTracks && audioTrack == null && songFile.getAudioTracks() >= 2;
+        String vaapiScaleFilter = fullVaapiPipeline ? resolveVaapiScaleFilter(songFile) : null;
         if (shouldMerge) {
             int trackCount = Math.max(2, songFile.getAudioTracks());
             int origIdx = songFile.getOriginalTrackIndex() != null
@@ -104,6 +126,16 @@ final class LiveTranscodeCommandBuilder {
                 command.add(audioFilter);
                 command.add("-map");
                 command.add("0:V:0?");
+            } else if (fullVaapiPipeline) {
+                if (vaapiScaleFilter != null) {
+                    command.add("[0:V:0]" + vaapiScaleFilter + "[vout];" + audioFilter);
+                    command.add("-map");
+                    command.add("[vout]");
+                } else {
+                    command.add(audioFilter);
+                    command.add("-map");
+                    command.add("0:V:0?");
+                }
             } else if (useVaapi) {
                 command.add("[0:V:0]" + LIVE_SCALE_EVEN_FILTER + ",format=nv12,hwupload[vout];" + audioFilter);
                 command.add("-map");
@@ -144,8 +176,15 @@ final class LiveTranscodeCommandBuilder {
             command.add("copy");
         } else if (useVaapi) {
             if (!shouldMerge) {
-                command.add("-vf");
-                command.add(LIVE_SCALE_EVEN_FILTER + ",format=nv12,hwupload");
+                if (fullVaapiPipeline) {
+                    if (vaapiScaleFilter != null) {
+                        command.add("-vf");
+                        command.add(vaapiScaleFilter);
+                    }
+                } else {
+                    command.add("-vf");
+                    command.add(LIVE_SCALE_EVEN_FILTER + ",format=nv12,hwupload");
+                }
             }
             command.add("-c:v");
             command.add("h264_vaapi");
@@ -238,5 +277,51 @@ final class LiveTranscodeCommandBuilder {
         command.add("frag_keyframe+empty_moov+default_base_moof");
         command.add("pipe:1");
         return List.copyOf(command);
+    }
+
+    private static boolean isKnownField(String value) {
+        if (value == null || value.isBlank()) return false;
+        return !"unknown".equalsIgnoreCase(value.trim());
+    }
+
+    private static boolean supportsVaapiFullPipeline(SongFile songFile) {
+        if (songFile == null || !isKnownField(songFile.getVideoCodec())) {
+            return false;
+        }
+        String codec = songFile.getVideoCodec().trim().toLowerCase(Locale.ROOT);
+        if (!VAAPI_DECODE_SAFE_CODECS.contains(codec)) {
+            return false;
+        }
+        // Only engage zero-copy VAAPI decode+encode when dimensions are known so we can safely emit scale_vaapi if >1080p.
+        return parseResolution(songFile.getResolution()) != null;
+    }
+
+    private static String resolveVaapiScaleFilter(SongFile songFile) {
+        int[] dims = parseResolution(songFile.getResolution());
+        if (dims == null) return null;
+        int w = dims[0];
+        int h = dims[1];
+        if (w <= MAX_OUTPUT_WIDTH && h <= MAX_OUTPUT_HEIGHT) {
+            // Native <=1080p feeds VAAPI hardware frames directly into h264_vaapi with zero scaling filter.
+            return null;
+        }
+        double scale = Math.min((double) MAX_OUTPUT_WIDTH / w, (double) MAX_OUTPUT_HEIGHT / h);
+        int targetW = Math.max(2, ((int) Math.floor(w * scale)) & ~1);
+        int targetH = Math.max(2, ((int) Math.floor(h * scale)) & ~1);
+        return "scale_vaapi=w=" + targetW + ":h=" + targetH + ":format=nv12";
+    }
+
+    private static int[] parseResolution(String resolution) {
+        if (resolution == null || resolution.isBlank()) return null;
+        String normalized = resolution.trim().toLowerCase(Locale.ROOT);
+        int sep = normalized.indexOf('x');
+        if (sep <= 0 || sep >= normalized.length() - 1) return null;
+        try {
+            int w = Integer.parseInt(normalized.substring(0, sep).trim());
+            int h = Integer.parseInt(normalized.substring(sep + 1).trim());
+            return (w > 0 && h > 0) ? new int[]{w, h} : null;
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 }
