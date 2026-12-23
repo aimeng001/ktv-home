@@ -16,25 +16,43 @@ data class LyricLine(
 object LrcParser {
     private val lineTag = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?]")
     private val wordTag = Regex("<(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?>")
+    private val offsetTag = Regex("^\\s*\\[offset\\s*:\\s*([+-]?\\d+)\\s*]\\s*$", RegexOption.IGNORE_CASE)
 
-    fun parse(raw: String): List<LyricLine> = raw.lineSequence().flatMap { line ->
-        val trimmed = line.trim()
-        val lineMatches = lineTag.findAll(trimmed).toList()
-        if (lineMatches.isEmpty()) return@flatMap emptySequence()
-        val content = trimmed.substring(lineMatches.last().range.last + 1).trim()
-        val matches = wordTag.findAll(content).toList()
-        val segments = matches.mapIndexed { index, tagMatch ->
-            val end = matches.getOrNull(index + 1)?.range?.first ?: content.length
-            LyricWord(toMillis(tagMatch), content.substring(tagMatch.range.last + 1, end))
+    fun parse(raw: String): List<LyricLine> {
+        val cleaned = raw.removePrefix("\uFEFF")
+        val offsetMs = extractOffsetMs(cleaned)
+        val applyOffset: (Long) -> Long = { ms -> (ms - offsetMs).coerceAtLeast(0L) }
+        return cleaned.lineSequence().flatMap { line ->
+            val trimmed = line.trim()
+            if (offsetTag.matches(trimmed)) return@flatMap emptySequence()
+            val lineMatches = lineTag.findAll(trimmed).toList()
+            if (lineMatches.isEmpty()) return@flatMap emptySequence()
+            val content = trimmed.substring(lineMatches.last().range.last + 1).trim()
+            val matches = wordTag.findAll(content).toList()
+            val segments = matches.mapIndexed { index, tagMatch ->
+                val end = matches.getOrNull(index + 1)?.range?.first ?: content.length
+                LyricWord(applyOffset(toMillis(tagMatch)), content.substring(tagMatch.range.last + 1, end))
+            }
+            val trailingEndMs = segments.lastOrNull()?.takeIf { it.text.isEmpty() }?.startMs
+            val words = segments.filter { it.text.isNotBlank() }
+            val text = content.replace(wordTag, "").trim()
+            lineMatches.asSequence().map {
+                val start = applyOffset(toMillis(it))
+                LyricLine(start, text, words, trailingEndMs?.takeIf { end -> end > start })
+            }
+        }.filter { it.text.isNotBlank() }.sortedBy { it.startMs }.toList()
+    }
+
+    private fun extractOffsetMs(raw: String): Long {
+        var offset = 0L
+        raw.lineSequence().forEach { line ->
+            val m = offsetTag.matchEntire(line.trim())
+            if (m != null) {
+                offset = m.groupValues[1].toLongOrNull() ?: offset
+            }
         }
-        val trailingEndMs = segments.lastOrNull()?.takeIf { it.text.isEmpty() }?.startMs
-        val words = segments.filter { it.text.isNotBlank() }
-        val text = content.replace(wordTag, "").trim()
-        lineMatches.asSequence().map {
-            val start = toMillis(it)
-            LyricLine(start, text, words, trailingEndMs?.takeIf { end -> end > start })
-        }
-    }.filter { it.text.isNotBlank() }.sortedBy { it.startMs }.toList()
+        return offset
+    }
 
     private fun toMillis(match: MatchResult): Long {
         val fraction = match.groupValues[3]

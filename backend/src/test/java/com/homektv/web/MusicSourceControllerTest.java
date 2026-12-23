@@ -152,6 +152,26 @@ class MusicSourceControllerTest {
         assertThat(result).containsEntry("success", true).containsKey("providerStatus");
     }
 
+    @Test
+    void alignSongLyricDelegatesToLyricFetchServiceAndRejectsWhenUnavailable() {
+        Fixture fixture = fixture();
+        assertThatThrownBy(() -> fixture.controller.alignSongLyric(42L, null))
+                .isInstanceOfSatisfying(ApiException.class,
+                        err -> assertThat(err.getCode()).isEqualTo("LYRIC_SERVICE_UNAVAILABLE"));
+
+        com.homektv.musicsource.LyricFetchService lyricService = mock(com.homektv.musicsource.LyricFetchService.class);
+        fixture.controller.setLyricFetchService(lyricService);
+        var expected = new com.homektv.musicsource.LyricFetchService.LyricAlignResult(
+                42L, -420, 0.63, true, -370, -420, -50, false, 1100, true, null, "[00:20.930]一", "word", 1, "/api/lyric/42");
+        when(lyricService.alignLyric(42L, "[00:21.350]一", true, false, 15000)).thenReturn(expected);
+
+        var actual = fixture.controller.alignSongLyric(
+                42L, new MusicSourceController.LyricAlignRequest("[00:21.350]一", true, false, 15000));
+
+        assertThat(actual).isEqualTo(expected);
+        verify(lyricService).alignLyric(42L, "[00:21.350]一", true, false, 15000);
+    }
+
     private static Fixture fixture() {
         MusicSourceConfigService config = mock(MusicSourceConfigService.class);
         MusicSourceSearchService search = mock(MusicSourceSearchService.class);

@@ -8,7 +8,8 @@ const { apiMock, alertMock, confirmMock, routeMock, routerMock } = vi.hoisted(()
     adminMetadataScrape: vi.fn(), adminPauseMetadataScrape: vi.fn(), adminCancelMetadataScrape: vi.fn(), adminResumeMetadataScrape: vi.fn(),
     adminRetryMetadataScrapeItem: vi.fn(), adminSong: vi.fn(), adminSongExternalMatches: vi.fn(),
     lyricText: vi.fn(), adminApplyManualMetadata: vi.fn(), adminApplyExternalMatch: vi.fn(),
-    adminApplyMetadataScrapeItem: vi.fn(), adminEditSong: vi.fn()
+    adminApplyMetadataScrapeItem: vi.fn(), adminEditSong: vi.fn(),
+    adminAlignSongLyric: vi.fn(), adminApplySongLyric: vi.fn()
   },
   alertMock: vi.fn(), confirmMock: vi.fn(), routeMock: { query: {} }, routerMock: { push: vi.fn() }
 }))
@@ -1089,6 +1090,57 @@ describe('MetadataScrapeView', () => {
     cancelBtn.click()
     await flushUi()
     expect(apiMock.adminCancelMetadataScrape).toHaveBeenCalledWith('batch-2')
+  })
+
+  it('auto-aligns lyrics via VAD, supports force-apply on low confidence, nudges timestamps, and saves immediately', async () => {
+    routeMock.query = { songIds: '42', review: '1' }
+    apiMock.adminSong.mockResolvedValue({
+      id: 42, title: '一生一念', artist: '段奥娟', language: '国语', lyricType: 'word', filePath: '/source/a.mp4'
+    })
+    apiMock.lyricText.mockResolvedValue('[00:21.350]<00:21.350>一<00:21.630>封<00:22.000>')
+    apiMock.adminAlignSongLyric
+      .mockResolvedValueOnce({
+        songId: 42, offsetMs: -1200, confidence: 0.15, confident: false, driftWarning: false, elapsedMs: 900,
+        applied: false, warning: '人声与歌词匹配度较低（相关系数 0.15）', alignedLrc: '[00:21.350]<00:21.350>一<00:21.630>封<00:22.000>'
+      })
+      .mockResolvedValueOnce({
+        songId: 42, offsetMs: -420, confidence: 0.63, confident: true, driftWarning: false, elapsedMs: 1200,
+        applied: true, warning: null, alignedLrc: '[00:20.930]<00:20.930>一<00:21.210>封<00:21.580>', lyricType: 'word'
+      })
+    apiMock.adminApplySongLyric.mockResolvedValue({ songId: 42, lyricType: 'word', lyricUrl: '/api/lyric/42' })
+
+    await mount()
+    await flushUi()
+
+    // First click returns low-confidence warning with force button
+    root.querySelector('.lyric-align-btn').click()
+    await flushUi()
+    expect(apiMock.adminAlignSongLyric).toHaveBeenCalledWith(42, {
+      lrcText: '[00:21.350]<00:21.350>一<00:21.630>封<00:22.000>', apply: true, force: false
+    })
+    expect(root.querySelector('.lyric-align-banner.warn').textContent).toContain('匹配度较低')
+
+    // Click force align button
+    root.querySelector('.lyric-align-banner .text-btn').click()
+    await flushUi()
+    expect(apiMock.adminAlignSongLyric).toHaveBeenLastCalledWith(42, {
+      lrcText: '[00:21.350]<00:21.350>一<00:21.630>封<00:22.000>', apply: true, force: true
+    })
+    expect(root.querySelector('.library-edit textarea').value).toContain('[00:20.930]')
+    expect(root.querySelector('.lyric-align-banner.ok').textContent).toContain('-420ms')
+
+    // Manual -0.1s nudge + immediate save
+    const nudgeBtns = [...root.querySelectorAll('.lyric-nudge-btn')]
+    nudgeBtns.find(b => b.textContent.includes('-0.1s')).click()
+    await nextTick()
+    expect(root.querySelector('.library-edit textarea').value).toContain('[00:20.830]')
+
+    apiMock.lyricText.mockResolvedValueOnce('[00:20.830]<00:20.830>一<00:21.110>封<00:21.480>')
+    root.querySelector('.lyric-save-now-btn').click()
+    await flushUi()
+    expect(apiMock.adminApplySongLyric).toHaveBeenCalledWith(42, {
+      lrcText: '[00:20.830]<00:20.830>一<00:21.110>封<00:21.480>', title: '一生一念', artist: '段奥娟'
+    })
   })
 
   function taskFixture(overrides = {}) {

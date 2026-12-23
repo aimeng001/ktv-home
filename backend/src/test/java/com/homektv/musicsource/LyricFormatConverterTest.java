@@ -69,6 +69,23 @@ class LyricFormatConverterTest {
         assertTrue(lrc.contains("[00:31.671]告诉我 风中为何 多挽歌<00:36.238>"));
     }
 
+    @Test
+    void shiftsLineAndWordTimestampsAndFoldsExistingOffsetHeader() {
+        String raw = String.join("\n",
+                "[ti:一生一念]",
+                "[offset:+200]",
+                "[00:00.500]<00:00.500>前<00:00.800>奏<00:01.000>",
+                "[00:21.350]<00:21.350>一<00:21.630>封<00:21.871>信<00:22.231>"
+        );
+        // Existing [offset:+200] means effective time is raw - 200ms; shifting by -400ms more => total -600ms
+        String shifted = LyricFormatConverter.shiftTimestamps(raw, -400);
+        assertFalse(shifted.contains("[offset:"));
+        assertTrue(shifted.contains("[00:00.000]<00:00.000>前<00:00.200>奏<00:00.400>"));
+        assertTrue(shifted.contains("[00:20.750]<00:20.750>一<00:21.030>封<00:21.271>信<00:21.631>"));
+        assertEquals(200L, LyricFormatConverter.extractOffsetMs(raw));
+        assertEquals(0L, LyricFormatConverter.extractOffsetMs(shifted));
+    }
+
     private static byte[] deflate(byte[] input) {
         Deflater deflater = new Deflater();
         deflater.setInput(input);

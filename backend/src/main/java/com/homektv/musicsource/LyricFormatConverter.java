@@ -40,6 +40,9 @@ public final class LyricFormatConverter {
             Pattern.MULTILINE);
     private static final Pattern LRC_LINE_TAG = Pattern.compile("\\[\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?]");
     private static final Pattern LRC_WORD_TAG = Pattern.compile("<\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?>");
+    private static final Pattern LRC_LINE_TAG_CAPTURE = Pattern.compile("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?]");
+    private static final Pattern LRC_WORD_TAG_CAPTURE = Pattern.compile("<(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?>");
+    private static final Pattern LRC_OFFSET_TAG = Pattern.compile("^\\s*\\[offset\\s*:\\s*([+-]?\\d+)\\s*]\\s*$", Pattern.CASE_INSENSITIVE);
 
     private static final Pattern CREDIT_PREFIX = Pattern.compile(
             "^(词|作词|曲|作曲|编曲|制作人|制作|吉他|贝斯|鼓|键盘|钢琴|笛|箫|二胡|古筝|琵琶|大提琴|小提琴|弦乐|配唱|和声|合声|录音|人声|混音|母带|统筹|监制|策划|宣传|出品|营销|发行|文案|设计|封面|鸣谢|特别鸣谢|感谢|总监|音乐总监|音乐制作|工作室|OP|SP|未经许可|版权|企划|推广|项目|艺术指导|演唱|原唱|翻唱|曲绘|视频|混音师|录音师|母带师|录音室|混音室|音频编辑|人声编辑|弦乐监制|弦乐编写|弦乐录音|弦乐团|乐团|管弦乐|程序员|编程|Program|Mix|Master|Vocal|Guitar|Bass|Drum|Strings|Producer|Arranged|Lyrics|Composed)",
@@ -247,6 +250,79 @@ public final class LyricFormatConverter {
 
     public static boolean hasWordTimings(String lrcText) {
         return lrcText != null && LRC_WORD_TAG.matcher(lrcText).find();
+    }
+
+    /** 提取标准 LRC 的 [offset:±ms] 标签值（毫秒）；未设置时返回 0。 */
+    public static long extractOffsetMs(String lrcText) {
+        if (lrcText == null || lrcText.isBlank()) {
+            return 0L;
+        }
+        long offset = 0L;
+        for (String line : stripBom(lrcText).split("\\r?\\n")) {
+            Matcher m = LRC_OFFSET_TAG.matcher(line);
+            if (m.matches()) {
+                offset = parseLongSafe(m.group(1));
+            }
+        }
+        return offset;
+    }
+
+    /**
+     * 将 LRC 中全部行级 {@code [mm:ss.xxx]} 与逐字 {@code <mm:ss.xxx>} 时间戳平移 {@code deltaMs} 毫秒。
+     * <p>若原文包含标准 {@code [offset:X]} 标签（正数表示歌词提前 X ms），会一并折算进实际时间戳并移除旧
+     * {@code [offset:...]} 头，确保旧版客户端与外部播放器均呈现一致时间轴。</p>
+     */
+    public static String shiftTimestamps(String lrcText, long deltaMs) {
+        if (lrcText == null || lrcText.isBlank()) {
+            return "";
+        }
+        String clean = stripBom(lrcText).replace("\r\n", "\n").replace('\r', '\n');
+        long existingOffset = extractOffsetMs(clean);
+        long totalShiftMs = deltaMs - existingOffset;
+        if (totalShiftMs == 0L && existingOffset == 0L) {
+            return clean.endsWith("\n") ? clean : clean + "\n";
+        }
+        StringBuilder out = new StringBuilder(clean.length() + 32);
+        String[] rows = clean.split("\n", -1);
+        for (int i = 0; i < rows.length; i++) {
+            String row = rows[i];
+            if (LRC_OFFSET_TAG.matcher(row).matches()) {
+                continue;
+            }
+            if (i == rows.length - 1 && row.isEmpty()) {
+                continue;
+            }
+            String shifted = replaceTags(row, LRC_LINE_TAG_CAPTURE, '[', ']', totalShiftMs);
+            shifted = replaceTags(shifted, LRC_WORD_TAG_CAPTURE, '<', '>', totalShiftMs);
+            out.append(shifted).append('\n');
+        }
+        return out.toString();
+    }
+
+    private static String replaceTags(String line, Pattern pattern, char open, char close, long deltaMs) {
+        Matcher m = pattern.matcher(line);
+        if (!m.find()) {
+            return line;
+        }
+        StringBuffer sb = new StringBuffer(line.length() + 16);
+        do {
+            long origMs = parseLrcTagMillis(m.group(1), m.group(2), m.group(3));
+            long nextMs = Math.max(0L, origMs + deltaMs);
+            m.appendReplacement(sb, open + formatLrcTime(nextMs) + close);
+        } while (m.find());
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static long parseLrcTagMillis(String minStr, String secStr, String fracStr) {
+        long min = parseLongSafe(minStr);
+        long sec = parseLongSafe(secStr);
+        long frac = 0L;
+        if (fracStr != null && !fracStr.isEmpty()) {
+            String padded = (fracStr + "000").substring(0, 3);
+            frac = parseLongSafe(padded);
+        }
+        return (min * 60L + sec) * 1_000L + frac;
     }
 
     public static int countTimedLines(String lrcText) {

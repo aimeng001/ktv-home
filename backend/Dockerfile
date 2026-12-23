@@ -66,6 +66,7 @@ RUN if [ -n "$APK_MIRROR" ]; then \
     && chown ktv:ktv /app /app/vision /app/extracted /data /music
 
 COPY --chown=ktv:ktv --chmod=0444 backend/src/main/resources/vision/ /app/vision/
+COPY --chown=ktv:ktv --chmod=0444 backend/audio/ /app/audio/
 COPY --chmod=0555 backend/docker-entrypoint.sh /usr/local/bin/home-ktv-entrypoint
 COPY --chown=ktv:ktv --from=build /build/extracted/lib /app/extracted/lib
 COPY --chown=ktv:ktv --from=build /build/extracted/home-ktv-server.jar /app/extracted/app.jar

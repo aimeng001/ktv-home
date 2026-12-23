@@ -172,6 +172,20 @@ public class MusicSourceController {
         return lyricFetchService.clearLyric(songId);
     }
 
+    @PostMapping("/songs/{songId}/lyrics/align")
+    public LyricFetchService.LyricAlignResult alignSongLyric(
+            @PathVariable long songId,
+            @RequestBody(required = false) LyricAlignRequest request) {
+        if (lyricFetchService == null) {
+            throw new ApiException("LYRIC_SERVICE_UNAVAILABLE", "歌词服务未启用");
+        }
+        String lrcText = request == null ? null : request.lrcText();
+        boolean apply = request != null && Boolean.TRUE.equals(request.apply());
+        boolean force = request != null && Boolean.TRUE.equals(request.force());
+        Integer maxShiftMs = request == null ? null : request.maxShiftMs();
+        return lyricFetchService.alignLyric(songId, lrcText, apply, force, maxShiftMs);
+    }
+
     private static Set<MusicProvider> parseProviders(List<String> values) {
         Set<MusicProvider> result = new LinkedHashSet<>();
         if (values != null) values.forEach(value -> result.add(MusicProvider.parse(value)));
@@ -210,4 +224,5 @@ public class MusicSourceController {
     public record ProviderRequest(List<String> providers) {}
     public record BatchMatchRequest(List<Long> songIds) {}
     public record LyricApplyRequest(String lrcText, String title, String artist) {}
+    public record LyricAlignRequest(String lrcText, Boolean apply, Boolean force, Integer maxShiftMs) {}
 }

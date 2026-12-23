@@ -38,4 +38,16 @@ class LrcParserTest {
         assertEquals(22231L, line.endMs)
         assertEquals(3, line.words.size)
     }
+
+    @Test
+    fun appliesStandardOffsetTagToLinesWordsAndEndMs() {
+        val earlier = LrcParser.parse("[offset:+500]\n[00:00.300]开头\n[00:21.350]<00:21.350>一<00:21.630>封<00:22.000>")
+        assertEquals(0L, earlier[0].startMs)
+        assertEquals(20850L, earlier[1].startMs)
+        assertEquals(listOf(20850L, 21130L), earlier[1].words.map { it.startMs })
+        assertEquals(21500L, earlier[1].endMs)
+
+        val later = LrcParser.parse("[offset:-300]\n[00:10.000]延后").single()
+        assertEquals(10300L, later.startMs)
+    }
 }

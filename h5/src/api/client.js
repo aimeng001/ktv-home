@@ -230,6 +230,7 @@ export const api = {
   adminApplyManualMetadata: (songId, fields, overrides) => request(`/admin/songs/${songId}/metadata/manual`, { method: 'POST', body: JSON.stringify({ fields, overrides }) }),
   adminLyricCandidates: (songId, keyword = '') => request(`/admin/songs/${songId}/lyrics/candidates` + (keyword ? `?keyword=${encodeURIComponent(keyword)}` : '')),
   adminApplySongLyric: (songId, body) => request(`/admin/songs/${songId}/lyrics/apply`, { method: 'POST', body: JSON.stringify(body) }),
+  adminAlignSongLyric: (songId, body = {}) => request(`/admin/songs/${songId}/lyrics/align`, { method: 'POST', body: JSON.stringify(body) }),
   adminClearSongLyric: (songId) => request(`/admin/songs/${songId}/lyrics`, { method: 'DELETE' }),
   adminStartMetadataScrape: (body) => request('/admin/metadata-scrapes', { method: 'POST', body: JSON.stringify(body) }),
   adminLatestMetadataScrape: () => request('/admin/metadata-scrapes/latest'),

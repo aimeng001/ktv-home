@@ -3,16 +3,23 @@ package com.homektv.musicsource;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.homektv.common.ApiException;
+import com.homektv.config.AppProperties;
 import com.homektv.domain.Song;
+import com.homektv.domain.SongFile;
 import com.homektv.library.AssetWriter;
 import com.homektv.library.CatalogRevisionService;
+import com.homektv.library.LibraryModePolicy;
 import com.homektv.library.LyricType;
+import com.homektv.repo.SongFileRepository;
 import com.homektv.repo.SongRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -44,6 +51,9 @@ public class LyricFetchService {
     private final MusicSourceHttp neteaseHttp;
     private final MusicSourceHttp qqHttp;
     private CatalogRevisionService catalogRevisionService;
+    private SongFileRepository songFileRepo;
+    private AppProperties appProperties;
+    private LyricAudioAligner lyricAudioAligner;
 
     @Autowired
     public LyricFetchService(SongRepository songRepo,
@@ -75,6 +85,21 @@ public class LyricFetchService {
     @Autowired(required = false)
     public void setCatalogRevisionService(CatalogRevisionService catalogRevisionService) {
         this.catalogRevisionService = catalogRevisionService;
+    }
+
+    @Autowired(required = false)
+    public void setSongFileRepo(SongFileRepository songFileRepo) {
+        this.songFileRepo = songFileRepo;
+    }
+
+    @Autowired(required = false)
+    public void setAppProperties(AppProperties appProperties) {
+        this.appProperties = appProperties;
+    }
+
+    @Autowired(required = false)
+    public void setLyricAudioAligner(LyricAudioAligner lyricAudioAligner) {
+        this.lyricAudioAligner = lyricAudioAligner;
     }
 
     public LyricSearchResponse searchCandidates(long songId, String keyword, Set<MusicProvider> requestedProviders) {
@@ -156,6 +181,123 @@ public class LyricFetchService {
             catalogRevisionService.bumpIfChanged(true);
         }
         return new LyricApplyResult(song.getId(), LyricType.NONE, Song.LYRIC_SOURCE_NONE, 0, null);
+    }
+
+    /**
+     * 基于 0.86MB 纯 NumPy FSMN-VAD 将当前单曲歌词与只读媒体音频自动对齐。
+     * <p>支持传入未保存的新歌词草稿，或直接对齐当前已缓存的歌曲歌词；仅当置信度达标（或显式 force=true）
+     * 且 apply=true 时才会覆写 {@code /data/lyrics/} 缓存并立即生效，绝不修改只读 NAS 源盘。</p>
+     */
+    @Transactional
+    public LyricAlignResult alignLyric(long songId,
+                                       String lrcTextOverride,
+                                       boolean apply,
+                                       boolean force,
+                                       Integer maxShiftMs) {
+        if (lyricAudioAligner == null || songFileRepo == null || appProperties == null) {
+            throw new ApiException("LYRIC_ALIGN_UNAVAILABLE", "歌词自动对齐服务未就绪");
+        }
+        Song song = songRepo.findById(songId)
+                .orElseThrow(() -> new ApiException("SONG_NOT_FOUND", "歌曲不存在"));
+        String rawLrc = resolveLyricSourceText(song, lrcTextOverride);
+        if (rawLrc == null || rawLrc.isBlank()) {
+            throw new ApiException("LYRIC_EMPTY", "当前歌曲暂无可对齐的歌词，请先联网检索或粘贴歌词");
+        }
+        if (rawLrc.getBytes(StandardCharsets.UTF_8).length > LyricFormatConverter.MAX_LYRIC_BYTES) {
+            throw new ApiException("LYRIC_TOO_LARGE", "歌词文件过大（上限 512KB）");
+        }
+        String normalized = LyricFormatConverter.normalizeToLrc(rawLrc, song.getTitle(), song.getArtist());
+        String detectedType = LyricType.detect(normalized);
+        if (LyricType.NONE.equals(detectedType)) {
+            throw new ApiException("LYRIC_NO_TIMESTAMPS", "未检测到有效时间轴，无法与音频对齐");
+        }
+
+        List<SongFile> files = songFileRepo.findBySongIdAndValidTrueOrderByPriorityDesc(songId);
+        if (files.isEmpty()) {
+            files = songFileRepo.findBySongIdOrderByPriorityDesc(songId);
+        }
+        SongFile primary = files.stream().findFirst()
+                .orElseThrow(() -> new ApiException("FILE_NOT_FOUND", "歌曲暂无可用媒体文件"));
+        Path mediaPath = LibraryModePolicy.requireReadablePathInsideActiveLibrary(
+                appProperties, Path.of(primary.getFilePath()));
+
+        int boundedMaxShift = maxShiftMs == null ? 15_000 : Math.max(1_000, Math.min(60_000, maxShiftMs));
+        LyricAudioAligner.AlignResult align = lyricAudioAligner.align(mediaPath, normalized, boundedMaxShift);
+        if (align == null || !align.ok()) {
+            String msg = (align != null && align.message() != null && !align.message().isBlank())
+                    ? align.message() : "音频对齐执行失败";
+            throw new ApiException("LYRIC_ALIGN_FAILED", msg);
+        }
+
+        boolean shouldShift = align.confident() || force;
+        String alignedLrc = shouldShift
+                ? LyricFormatConverter.shiftTimestamps(normalized, align.offsetMs())
+                : normalized;
+        String warning = buildAlignWarning(align, shouldShift);
+        boolean persisted = false;
+        String lyricUrl = song.getLyricPath() != null ? "/api/lyric/" + song.getId() : null;
+        String finalType = LyricType.detect(alignedLrc);
+
+        if (apply && shouldShift) {
+            String path = assetWriter.writeLyric(song.getFingerprint(), alignedLrc);
+            song.setLyricPath(path);
+            song.setLyricType(finalType);
+            song.setLyricSource(Song.LYRIC_SOURCE_MANUAL);
+            songRepo.save(song);
+            if (catalogRevisionService != null) {
+                catalogRevisionService.bumpIfChanged(true);
+            }
+            persisted = true;
+            lyricUrl = "/api/lyric/" + song.getId();
+        }
+
+        return new LyricAlignResult(
+                song.getId(),
+                align.offsetMs(),
+                align.confidence(),
+                align.confident(),
+                align.firstHalfOffsetMs(),
+                align.secondHalfOffsetMs(),
+                align.driftMs(),
+                align.driftWarning(),
+                align.elapsedMs(),
+                persisted,
+                warning,
+                alignedLrc,
+                finalType,
+                LyricFormatConverter.countTimedLines(alignedLrc),
+                lyricUrl
+        );
+    }
+
+    private String resolveLyricSourceText(Song song, String override) {
+        if (override != null && !override.isBlank()) {
+            return override;
+        }
+        if (song.getLyricPath() == null || song.getLyricPath().isBlank()) {
+            return "";
+        }
+        Path cached = assetWriter.readableCachePath(song.getLyricPath()).orElse(null);
+        if (cached == null) {
+            return "";
+        }
+        try {
+            return Files.readString(cached, StandardCharsets.UTF_8);
+        } catch (IOException ex) {
+            throw new ApiException("LYRIC_READ_FAILED", "读取已缓存歌词失败：" + ex.getMessage());
+        }
+    }
+
+    private static String buildAlignWarning(LyricAudioAligner.AlignResult align, boolean shifted) {
+        if (!shifted) {
+            return String.format("人声与歌词匹配度较低（相关系数 %.2f），未自动覆盖；建议确认歌曲版本或使用拍点/微调对齐",
+                    align.confidence());
+        }
+        if (align.driftWarning()) {
+            return String.format("检测到前后半首存在 %+dms 漂移（前半首 %+dms / 后半首 %+dms），该 MV 可能经过中段剪辑或变速，建议试听核对",
+                    align.driftMs(), align.firstHalfOffsetMs(), align.secondHalfOffsetMs());
+        }
+        return null;
     }
 
     private List<LyricCandidate> fetchKugouCandidates(Song song, String query) {
@@ -387,4 +529,20 @@ public class LyricFetchService {
 
     public record LyricApplyResult(long songId, String lyricType, String lyricSource,
                                    int lineCount, String lyricUrl) {}
+
+    public record LyricAlignResult(long songId,
+                                   int offsetMs,
+                                   double confidence,
+                                   boolean confident,
+                                   int firstHalfOffsetMs,
+                                   int secondHalfOffsetMs,
+                                   int driftMs,
+                                   boolean driftWarning,
+                                   int elapsedMs,
+                                   boolean applied,
+                                   String warning,
+                                   String alignedLrc,
+                                   String lyricType,
+                                   int lineCount,
+                                   String lyricUrl) {}
 }

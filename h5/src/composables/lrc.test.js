@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { parseLrc } from './lrc'
+import { extractLrcOffsetMs, formatLrcTime, parseLrc, shiftLrcTimestamps } from './lrc'
 
 describe('parseLrc', () => {
   it('解析逐行 LRC', () => {
@@ -77,5 +77,30 @@ describe('parseLrc', () => {
     expect(lines[0].text).toBe('一封信')
     expect(lines[0].endMs).toBe(22231)
     expect(lines[0].words).toHaveLength(3)
+  })
+
+  it('applies standard LRC [offset:±ms] header (positive earlier, negative later) and clamps at 0', () => {
+    const earlier = parseLrc('[offset:+500]\n[00:00.300]开头\n[00:21.350]<00:21.350>一<00:21.630>封<00:22.000>')
+    expect(earlier[0].time).toBe(0)
+    expect(earlier[1].time).toBe(20850)
+    expect(earlier[1].words.map(w => w.time)).toEqual([20850, 21130])
+    expect(earlier[1].endMs).toBe(21500)
+
+    const later = parseLrc('[offset:-300]\n[00:10.000]延后')
+    expect(later[0].time).toBe(10300)
+  })
+
+  it('shifts all line and word timestamps directly while folding existing [offset:] tags', () => {
+    const raw = '[ti:歌名]\n[offset:+200]\n[00:21.350]<00:21.350>一<00:21.630>封<00:22.000>'
+    expect(extractLrcOffsetMs('')).toBe(0)
+    expect(extractLrcOffsetMs(raw)).toBe(200)
+    const shifted = shiftLrcTimestamps(raw, -300)
+    expect(shifted).not.toContain('[offset:')
+    expect(shifted).toContain('[00:20.850]<00:20.850>一<00:21.130>封<00:21.500>')
+    expect(shiftLrcTimestamps('', 100)).toBe('')
+    expect(shiftLrcTimestamps('[00:01.000]不变', 0)).toBe('[00:01.000]不变')
+    expect(shiftLrcTimestamps('[00:01.000]无效值', NaN)).toBe('[00:01.000]无效值')
+    expect(formatLrcTime(65432)).toBe('01:05.432')
+    expect(formatLrcTime(NaN)).toBe('00:00.000')
   })
 })

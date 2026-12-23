@@ -500,4 +500,16 @@ describe('api client iktv reference fusion endpoints', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/admin/iktv-reference/fusion/batches/7/rollback')
     expect(fetchMock.mock.calls[0][1].method).toBe('POST')
   })
+
+  it('posts admin lyric auto-align payload with default and explicit bodies', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({ ok: true, offsetMs: -420 }))
+
+    await api.adminAlignSongLyric(42)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/admin/songs/42/lyrics/align')
+    expect(fetchMock.mock.calls[0][1].method).toBe('POST')
+    expect(fetchMock.mock.calls[0][1].body).toBe('{}')
+
+    await api.adminAlignSongLyric(42, { apply: true, force: false })
+    expect(fetchMock.mock.calls[1][1].body).toBe('{"apply":true,"force":false}')
+  })
 })

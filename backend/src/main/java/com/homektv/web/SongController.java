@@ -253,8 +253,19 @@ public class SongController {
     public ResponseEntity<Resource> lyric(@PathVariable Long id) {
         return songRepo.findById(id)
                 .filter(s -> s.getLyricPath() != null)
-                .map(s -> serveFile(s.getLyricPath(), MediaType.TEXT_PLAIN))
+                .map(s -> serveNoCacheFile(s.getLyricPath(), MediaType.TEXT_PLAIN))
                 .orElse(ResponseEntity.notFound().build());
+    }
+
+    private ResponseEntity<Resource> serveNoCacheFile(String relPath, MediaType fallbackType) {
+        Path file = assetWriter.readableCachePath(relPath).orElse(null);
+        if (file == null) {
+            return ResponseEntity.notFound().build();
+        }
+        return ResponseEntity.ok()
+                .contentType(fallbackType)
+                .cacheControl(CacheControl.noCache())
+                .body(new FileSystemResource(file));
     }
 
     private ResponseEntity<Resource> serveFile(String relPath, MediaType fallbackType) {
