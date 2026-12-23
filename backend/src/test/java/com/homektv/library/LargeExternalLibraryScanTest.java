@@ -123,6 +123,12 @@ class LargeExternalLibraryScanTest {
         registry.add("app.ktv-library-path", () -> dataDir.resolve("managed").toString());
         registry.add("app.library-mode", () -> "EXTERNAL_READ_ONLY");
         registry.add("app.data-path", dataDir::toString);
+        registry.add("app.music-sources.default-enabled", () -> "false");
+        registry.add("app.artist-avatar.fallback-enabled", () -> "false");
+        registry.add("app.artist-avatar.recrop-enabled", () -> "false");
+        registry.add("app.artist-profile.refresh-retry-ms", () -> "3600000");
+        registry.add("app.artist-avatar.pending-reconcile-ms", () -> "3600000");
+        registry.add("app.artist-avatar.enqueue-retry-ms", () -> "3600000");
     }
 
     @BeforeAll

@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1.7
+# Stable runtime base image shared by release builds.
+# Rebuild only when OS packages, FFmpeg, OpenCV/YuNet dependencies, VAAPI drivers,
+# or the runtime user contract change.
+
+ARG BASE_REGISTRY=docker.io
+FROM ${BASE_REGISTRY}/library/eclipse-temurin:21-jre-alpine
+
+WORKDIR /app
+ENV KTV_DATA_PATH=/data
+
+ARG APK_MIRROR=""
+
+# Intel VAAPI requires the userspace iHD driver in addition to FFmpeg's VAAPI encoders.
+# intel-media-driver is x86_64-only, so keep the multi-architecture ARM64 image unchanged.
+RUN if [ -n "$APK_MIRROR" ]; then \
+      sed -i "s#https://dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories; \
+    fi \
+    && sed -i -E 's|^#(.*community)|\1|' /etc/apk/repositories \
+    && for attempt in 1 2 3; do \
+      apk add --no-cache ffmpeg su-exec python3 py3-opencv && break; \
+      if [ "$attempt" -eq 3 ]; then exit 1; fi; \
+      sleep 5; \
+    done \
+    && python3 -c "import cv2, numpy; assert hasattr(cv2, 'FaceDetectorYN')" \
+    && if [ "$(apk --print-arch)" = "x86_64" ]; then \
+      apk add --no-cache intel-media-driver libva-utils; \
+    fi \
+    && addgroup -S ktv \
+    && adduser -S -D -H -G ktv ktv \
+    && mkdir -p /data /music /app/vision /app/extracted \
+    && chown ktv:ktv /app /app/vision /app/extracted /data /music

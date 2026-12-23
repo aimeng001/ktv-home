@@ -73,6 +73,7 @@ COPY --chown=ktv:ktv --from=build /build/extracted/home-ktv-server.jar /app/extr
 # Keep per-release metadata at the very end so changing version/SHA/timestamp never
 # invalidates any filesystem layer above.
 ARG KTV_RELEASE_VERSION=0.1.0-dev
+ARG KTV_TV_APK_VERSION=0.1.0-dev
 ARG KTV_RELEASE_VERSION_CODE=1
 ARG KTV_GIT_SHA=unknown
 ARG KTV_BUILD_TIME=unknown
@@ -81,8 +82,8 @@ ENV KTV_RELEASE_VERSION=${KTV_RELEASE_VERSION} \
     KTV_RELEASE_VERSION_CODE=${KTV_RELEASE_VERSION_CODE} \
     KTV_BUILD_GIT_SHA=${KTV_GIT_SHA} \
     KTV_BUILD_TIME=${KTV_BUILD_TIME} \
-    KTV_RELEASE_ARMEABI_V7A_APK=classpath:/static/tv-apk/home-ktv-tv-${KTV_RELEASE_VERSION}-armeabi-v7a.apk \
-    KTV_RELEASE_ARM64_V8A_APK=classpath:/static/tv-apk/home-ktv-tv-${KTV_RELEASE_VERSION}-arm64-v8a.apk
+    KTV_RELEASE_ARMEABI_V7A_APK=classpath:/static/tv-apk/home-ktv-tv-${KTV_TV_APK_VERSION}-armeabi-v7a.apk \
+    KTV_RELEASE_ARM64_V8A_APK=classpath:/static/tv-apk/home-ktv-tv-${KTV_TV_APK_VERSION}-arm64-v8a.apk
 
 LABEL org.opencontainers.image.version="${KTV_RELEASE_VERSION}" \
       org.opencontainers.image.revision="${KTV_GIT_SHA}" \

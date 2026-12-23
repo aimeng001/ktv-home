@@ -1,0 +1,57 @@
+name: Runtime Base
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - backend/Dockerfile.base
+      - .github/workflows/runtime-base.yml
+  schedule:
+    # Monthly refresh for Alpine security updates (ffmpeg/openssl/python/opencv).
+    - cron: "17 3 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: runtime-base-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BASE_IMAGE: ghcr.io/aimeng001/ktv-home-base
+
+jobs:
+  build-base:
+    name: Build multi-arch runtime base image
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute base Dockerfile hash tag
+        id: hash
+        run: |
+          set -euo pipefail
+          tag="$(sha256sum backend/Dockerfile.base | cut -c1-12)"
+          echo "base_tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push runtime base image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile.base
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          build-args: |
+            BASE_REGISTRY=docker.io
+          tags: |
+            ${{ env.BASE_IMAGE }}:${{ steps.hash.outputs.base_tag }}
+            ${{ env.BASE_IMAGE }}:latest

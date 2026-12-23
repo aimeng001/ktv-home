@@ -61,7 +61,11 @@ public class ReleaseController {
         String path = pathFor(abi);
         Resource resource = resources.getResource(path);
         boolean available = resource.exists() && resource.isReadable();
-        String fileName = "home-ktv-tv-" + properties.getRelease().getVersion() + "-" + abi + ".apk";
+        String resourceName = resource.getFilename();
+        String expectedPattern = "^home-ktv-tv-[0-9][0-9A-Za-z.-]*-" + abi + "\\.apk$";
+        String fileName = (resourceName != null && resourceName.matches(expectedPattern))
+                ? resourceName
+                : "home-ktv-tv-" + properties.getRelease().getVersion() + "-" + abi + ".apk";
         return new PackageInfo(abi, available, "/api/release/tv/apk/" + abi, fileName,
                 available ? contentLength(resource) : 0);
     }

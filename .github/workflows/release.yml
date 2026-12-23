@@ -21,6 +21,7 @@ on:
 permissions:
   contents: write
   packages: write
+  actions: read
 
 concurrency:
   group: release-${{ inputs.version || github.ref_name }}
@@ -28,12 +29,27 @@ concurrency:
 
 env:
   IMAGE_NAME: ghcr.io/aimeng001/ktv-home
+  BASE_IMAGE_NAME: ghcr.io/aimeng001/ktv-home-base
   RAW_RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
 
 jobs:
-  release-source:
-    name: Verify release source
+  prepare:
+    name: Verify source, resolve metadata, and plan reuse
     runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      version_name: ${{ steps.meta.outputs.version_name }}
+      artifact_version: ${{ steps.meta.outputs.artifact_version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      channel: ${{ steps.meta.outputs.channel }}
+      unstable: ${{ steps.meta.outputs.unstable }}
+      ci_passed: ${{ steps.plan.outputs.ci_passed }}
+      prev_tag: ${{ steps.plan.outputs.prev_tag }}
+      tv_changed: ${{ steps.plan.outputs.tv_changed }}
+      tv_reusable_version: ${{ steps.plan.outputs.tv_reusable_version }}
+      rebuild_h5: ${{ steps.plan.outputs.rebuild_h5 }}
+      base_tag: ${{ steps.plan.outputs.base_tag }}
+      base_exists: ${{ steps.plan.outputs.base_exists }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,19 +77,6 @@ jobs:
             echo "Unsupported release event: $GITHUB_EVENT_NAME." >&2
             exit 1
           fi
-
-  release-meta:
-    name: Resolve release metadata
-    runs-on: ubuntu-latest
-    needs: release-source
-    outputs:
-      release_tag: ${{ steps.meta.outputs.release_tag }}
-      version_name: ${{ steps.meta.outputs.version_name }}
-      artifact_version: ${{ steps.meta.outputs.artifact_version }}
-      version_code: ${{ steps.meta.outputs.version_code }}
-      channel: ${{ steps.meta.outputs.channel }}
-      unstable: ${{ steps.meta.outputs.unstable }}
-    steps:
       - name: Resolve stable or unstable version
         id: meta
         env:
@@ -105,11 +108,125 @@ jobs:
           echo "version_code=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
           [[ "$channel" == unstable ]] && echo "unstable=true" >> "$GITHUB_OUTPUT" || echo "unstable=false" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Plan CI reuse, APK reuse, H5 sync, and runtime base image
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          set -euo pipefail
+
+          # 1. Reuse CI result if CI workflow already succeeded for this exact SHA.
+          ci_passed="false"
+          if gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=20" \
+              --jq '.workflow_runs[] | select(.status == "completed" and .conclusion == "success") | .id' \
+              2>/dev/null | head -n 1 | grep -q .; then
+            ci_passed="true"
+          fi
+          echo "ci_passed=$ci_passed" >> "$GITHUB_OUTPUT"
+
+          # 2. Check runtime base image availability in GHCR.
+          base_tag="$(sha256sum backend/Dockerfile.base | cut -c1-12)"
+          base_exists="false"
+          if docker manifest inspect "${BASE_IMAGE_NAME}:${base_tag}" >/dev/null 2>&1; then
+            base_exists="true"
+          fi
+          echo "base_tag=$base_tag" >> "$GITHUB_OUTPUT"
+          echo "base_exists=$base_exists" >> "$GITHUB_OUTPUT"
+
+          # 3. Determine previous published release to decide APK & H5 reuse.
+          prev_tag=""
+          tv_changed="true"
+          tv_reusable_version=""
+          rebuild_h5="false"
+
+          if [[ ! -f backend/src/main/resources/static/m/index.html ]]; then
+            rebuild_h5="true"
+          fi
+
+          if releases_json="$(gh release list --limit 20 --json tagName,isPrerelease,isDraft 2>/dev/null)"; then
+            if [[ "$CHANNEL" == "stable" ]]; then
+              prev_tag="$(echo "$releases_json" | jq -r --arg cur "$RELEASE_TAG" \
+                '[.[] | select(.isDraft == false and .isPrerelease == false and .tagName != $cur)][0].tagName // empty')"
+            fi
+            if [[ -z "$prev_tag" ]]; then
+              prev_tag="$(echo "$releases_json" | jq -r --arg cur "$RELEASE_TAG" \
+                '[.[] | select(.isDraft == false and .tagName != $cur)][0].tagName // empty')"
+            fi
+          fi
+
+          if [[ -n "$prev_tag" ]] && git rev-parse --verify "refs/tags/${prev_tag}" >/dev/null 2>&1; then
+            if git diff --quiet "refs/tags/${prev_tag}" "$GITHUB_SHA" -- android-tv; then
+              assets_json="$(gh release view "$prev_tag" --json assets 2>/dev/null || echo '{"assets":[]}')"
+              arm32_name="$(echo "$assets_json" | jq -r '[.assets[].name | select(test("^home-ktv-tv-[0-9].*-armeabi-v7a\\.apk$"))][0] // empty')"
+              arm64_name="$(echo "$assets_json" | jq -r '[.assets[].name | select(test("^home-ktv-tv-[0-9].*-arm64-v8a\\.apk$"))][0] // empty')"
+              if [[ -n "$arm32_name" && -n "$arm64_name" ]]; then
+                arm32_ver="${arm32_name#home-ktv-tv-}"
+                arm32_ver="${arm32_ver%-armeabi-v7a.apk}"
+                arm64_ver="${arm64_name#home-ktv-tv-}"
+                arm64_ver="${arm64_ver%-arm64-v8a.apk}"
+                if [[ -n "$arm32_ver" && "$arm32_ver" == "$arm64_ver" ]]; then
+                  tv_changed="false"
+                  tv_reusable_version="$arm64_ver"
+                fi
+              fi
+            fi
+
+            # Rebuild H5 only if source changed since prev_tag without committed static/m output.
+            if ! git diff --quiet "refs/tags/${prev_tag}" "$GITHUB_SHA" -- h5/src h5/index.html h5/package.json h5/package-lock.json h5/vite.config.js \
+                && git diff --quiet "refs/tags/${prev_tag}" "$GITHUB_SHA" -- backend/src/main/resources/static/m; then
+              rebuild_h5="true"
+            fi
+          fi
+
+          echo "prev_tag=$prev_tag" >> "$GITHUB_OUTPUT"
+          echo "tv_changed=$tv_changed" >> "$GITHUB_OUTPUT"
+          echo "tv_reusable_version=$tv_reusable_version" >> "$GITHUB_OUTPUT"
+          echo "rebuild_h5=$rebuild_h5" >> "$GITHUB_OUTPUT"
+          echo "Plan: ci_passed=$ci_passed base_tag=$base_tag base_exists=$base_exists prev_tag=$prev_tag tv_changed=$tv_changed tv_reusable_version=$tv_reusable_version rebuild_h5=$rebuild_h5"
+
+  runtime-base:
+    name: Build runtime base image (if changed)
+    runs-on: ubuntu-latest
+    needs: prepare
+    if: needs.prepare.outputs.base_exists != 'true'
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push multi-arch runtime base image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile.base
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          build-args: |
+            BASE_REGISTRY=docker.io
+          tags: |
+            ${{ env.BASE_IMAGE_NAME }}:${{ needs.prepare.outputs.base_tag }}
+            ${{ env.BASE_IMAGE_NAME }}:latest
 
   backend-release-gate:
     name: Backend release gate
     runs-on: ubuntu-latest
-    needs: release-meta
+    needs: prepare
+    if: needs.prepare.outputs.ci_passed != 'true'
     defaults:
       run:
         working-directory: backend
@@ -131,7 +248,8 @@ jobs:
   large-scan-gate:
     name: Large library scan gate
     runs-on: ubuntu-latest
-    needs: release-meta
+    needs: prepare
+    if: needs.prepare.outputs.ci_passed != 'true'
     timeout-minutes: 30
     defaults:
       run:
@@ -161,12 +279,15 @@ jobs:
           test
 
   android-tv:
-    name: Build signed TV APKs
+    name: Build or reuse signed TV APKs
     runs-on: ubuntu-latest
-    needs: release-meta
+    needs: prepare
+    outputs:
+      tv_version: ${{ steps.tv_meta.outputs.tv_version }}
+      reused: ${{ steps.tv_meta.outputs.reused }}
     env:
-      KTV_TV_VERSION_NAME: ${{ needs.release-meta.outputs.version_name }}
-      KTV_TV_VERSION_CODE: ${{ needs.release-meta.outputs.version_code }}
+      KTV_TV_VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+      KTV_TV_VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
     defaults:
       run:
         working-directory: android-tv
@@ -192,19 +313,39 @@ jobs:
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
       - name: Add Android build tools to PATH
         run: echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+      - name: Reuse previous signed Release APKs
+        if: needs.prepare.outputs.tv_changed == 'false' && needs.prepare.outputs.prev_tag != '' && needs.prepare.outputs.tv_reusable_version != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREV_TAG: ${{ needs.prepare.outputs.prev_tag }}
+          TV_VER: ${{ needs.prepare.outputs.tv_reusable_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p staged-apks
+          gh release download "$PREV_TAG" \
+            --pattern "home-ktv-tv-${TV_VER}-armeabi-v7a.apk" \
+            --pattern "home-ktv-tv-${TV_VER}-arm64-v8a.apk" \
+            --dir staged-apks
+          test -f "staged-apks/home-ktv-tv-${TV_VER}-armeabi-v7a.apk"
+          test -f "staged-apks/home-ktv-tv-${TV_VER}-arm64-v8a.apk"
       - uses: gradle/actions/setup-gradle@v4
+        if: needs.prepare.outputs.tv_changed != 'false' || needs.prepare.outputs.prev_tag == '' || needs.prepare.outputs.tv_reusable_version == ''
       - name: Verify FFmpeg extension
+        if: needs.prepare.outputs.tv_changed != 'false' || needs.prepare.outputs.prev_tag == '' || needs.prepare.outputs.tv_reusable_version == ''
         run: echo "9feed2a29f7717955f579eff0373503ef3f8681734b053797fbda3cf62b3a5ab  app/libs/media3-decoder-ffmpeg.aar" | sha256sum -c -
       - name: Verify POSIX entrypoints
+        if: needs.prepare.outputs.tv_changed != 'false' || needs.prepare.outputs.prev_tag == '' || needs.prepare.outputs.tv_reusable_version == ''
         working-directory: .
         run: python scripts/repo_portability_test.py
       - name: Prepare release signing keystore
+        if: needs.prepare.outputs.tv_changed != 'false' || needs.prepare.outputs.prev_tag == '' || needs.prepare.outputs.tv_reusable_version == ''
         env:
           KTV_TV_KEYSTORE_BASE64: ${{ secrets.KTV_TV_KEYSTORE_BASE64 }}
         run: |
           test -n "$KTV_TV_KEYSTORE_BASE64"
           printf '%s' "$KTV_TV_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/home-ktv-release.keystore"
       - name: Build signed Release APKs
+        if: needs.prepare.outputs.tv_changed != 'false' || needs.prepare.outputs.prev_tag == '' || needs.prepare.outputs.tv_reusable_version == ''
         env:
           KTV_TV_KEYSTORE: ${{ runner.temp }}/home-ktv-release.keystore
           KTV_TV_STORE_PASSWORD: ${{ secrets.KTV_TV_STORE_PASSWORD }}
@@ -215,6 +356,14 @@ jobs:
           test -n "$KTV_TV_KEY_ALIAS"
           test -n "$KTV_TV_KEY_PASSWORD"
           ./gradlew --build-cache testReleaseUnitTest lintRelease assembleRelease
+      - name: Stage versioned APKs
+        if: needs.prepare.outputs.tv_changed != 'false' || needs.prepare.outputs.prev_tag == '' || needs.prepare.outputs.tv_reusable_version == ''
+        run: |
+          mkdir -p staged-apks
+          cp app/build/outputs/apk/release/*armeabi-v7a*.apk \
+            "staged-apks/home-ktv-tv-${{ needs.prepare.outputs.version_name }}-armeabi-v7a.apk"
+          cp app/build/outputs/apk/release/*arm64-v8a*.apk \
+            "staged-apks/home-ktv-tv-${{ needs.prepare.outputs.version_name }}-arm64-v8a.apk"
       - name: Verify release signer certificate continuity
         env:
           KTV_TV_CERT_SHA256: ${{ secrets.KTV_TV_CERT_SHA256 }}
@@ -222,57 +371,121 @@ jobs:
           set -euo pipefail
           test -n "$KTV_TV_CERT_SHA256"
           expected="$(printf '%s' "$KTV_TV_CERT_SHA256" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
-          for apk in app/build/outputs/apk/release/*.apk; do
+          count=0
+          for apk in staged-apks/*.apk; do
             actual="$(apksigner verify --print-certs "$apk" | awk -F': ' '/certificate SHA-256 digest/{print $2; exit}' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
             if [[ -z "$actual" || "$actual" != "$expected" ]]; then
               echo "Signer certificate mismatch for $apk" >&2
               exit 1
             fi
+            count=$((count + 1))
           done
-      - name: Stage versioned APKs
+          test "$count" -eq 2
+      - name: Record TV APK version metadata
+        id: tv_meta
+        env:
+          TV_CHANGED: ${{ needs.prepare.outputs.tv_changed }}
+          PREV_TAG: ${{ needs.prepare.outputs.prev_tag }}
+          TV_REUSABLE_VERSION: ${{ needs.prepare.outputs.tv_reusable_version }}
+          VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
         run: |
-          mkdir -p staged-apks
-          cp app/build/outputs/apk/release/*armeabi-v7a*.apk \
-            "staged-apks/home-ktv-tv-${{ needs.release-meta.outputs.version_name }}-armeabi-v7a.apk"
-          cp app/build/outputs/apk/release/*arm64-v8a*.apk \
-            "staged-apks/home-ktv-tv-${{ needs.release-meta.outputs.version_name }}-arm64-v8a.apk"
+          set -euo pipefail
+          if [[ "$TV_CHANGED" == "false" && -n "$PREV_TAG" && -n "$TV_REUSABLE_VERSION" ]]; then
+            echo "tv_version=$TV_REUSABLE_VERSION" >> "$GITHUB_OUTPUT"
+            echo "reused=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tv_version=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+            echo "reused=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Upload signed Release APKs
         uses: actions/upload-artifact@v4
         with:
-          name: home-ktv-tv-${{ needs.release-meta.outputs.artifact_version }}-release
+          name: home-ktv-tv-${{ needs.prepare.outputs.artifact_version }}-release
           path: android-tv/staged-apks/*.apk
           if-no-files-found: error
 
-  docker-runtime-test:
-    name: Candidate Docker runtime smoke test
+  image:
+    name: Build once, smoke test, and promote image
     runs-on: ubuntu-latest
-    needs: [release-meta, backend-release-gate, large-scan-gate, android-tv]
-    timeout-minutes: 45
+    needs: [prepare, runtime-base, backend-release-gate, large-scan-gate, android-tv]
+    if: |
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.android-tv.result == 'success' &&
+      (needs.runtime-base.result == 'success' || needs.runtime-base.result == 'skipped') &&
+      (needs.backend-release-gate.result == 'success' || needs.backend-release-gate.result == 'skipped') &&
+      (needs.large-scan-gate.result == 'success' || needs.large-scan-gate.result == 'skipped')
+    timeout-minutes: 25
+    outputs:
+      image_digest: ${{ steps.publish_image.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
       - name: Download signed TV APKs
         uses: actions/download-artifact@v4
         with:
-          name: home-ktv-tv-${{ needs.release-meta.outputs.artifact_version }}-release
-          path: downloaded-apks
-      - name: Add TV APKs to candidate build context
+          name: home-ktv-tv-${{ needs.prepare.outputs.artifact_version }}-release
+          path: backend/src/main/resources/static/tv-apk
+      - uses: actions/setup-node@v4
+        if: needs.prepare.outputs.rebuild_h5 == 'true'
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: h5/package-lock.json
+      - name: Rebuild H5 static assets if stale
+        if: needs.prepare.outputs.rebuild_h5 == 'true'
+        working-directory: h5
+        run: npm ci --no-audit --no-fund --prefer-offline && npm run build
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Cache Maven wrapper distribution
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/wrapper
+          key: ${{ runner.os }}-maven-wrapper-${{ hashFiles('backend/.mvn/wrapper/maven-wrapper.properties') }}
+      - name: Package and extract Spring Boot JAR once
+        working-directory: backend
         run: |
           set -euo pipefail
-          mkdir -p dist/tv-apk
-          cp downloaded-apks/*.apk dist/tv-apk/
-      - name: Build candidate amd64 image
+          ./mvnw --batch-mode -T 1C package -DskipTests
+          rm -rf ../build-artifact/extracted
+          mkdir -p ../build-artifact/extracted
+          java -Djarmode=tools -jar target/home-ktv-server.jar extract --destination ../build-artifact/extracted
+          test -f ../build-artifact/extracted/home-ktv-server.jar
+          test -d ../build-artifact/extracted/lib
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push multi-arch candidate image once
+        id: publish_image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          build-args: |
+            RUNTIME_BASE_IMAGE=${{ env.BASE_IMAGE_NAME }}:${{ needs.prepare.outputs.base_tag }}
+            KTV_RELEASE_VERSION=${{ needs.prepare.outputs.version_name }}
+            KTV_TV_APK_VERSION=${{ needs.android-tv.outputs.tv_version }}
+            KTV_RELEASE_VERSION_CODE=${{ needs.prepare.outputs.version_code }}
+            KTV_GIT_SHA=${{ github.sha }}
+            KTV_BUILD_TIME=${{ github.run_started_at }}
+          tags: |
+            ${{ env.IMAGE_NAME }}:rc-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Pull candidate amd64 image for runtime smoke test
         env:
-          BUILD_TIME: ${{ github.run_started_at }}
+          CANDIDATE_REF: ${{ env.IMAGE_NAME }}@${{ steps.publish_image.outputs.digest }}
         run: |
           set -euo pipefail
-          docker build \
-            --file backend/Dockerfile \
-            --build-arg BASE_REGISTRY=docker.io \
-            --build-arg KTV_RELEASE_VERSION="${{ needs.release-meta.outputs.version_name }}" \
-            --build-arg KTV_RELEASE_VERSION_CODE="${{ needs.release-meta.outputs.version_code }}" \
-            --build-arg KTV_GIT_SHA="$GITHUB_SHA" \
-            --build-arg KTV_BUILD_TIME="$BUILD_TIME" \
-            --tag home-ktv:candidate .
+          docker pull --platform linux/amd64 "$CANDIDATE_REF"
+          docker tag "$CANDIDATE_REF" home-ktv:candidate
       - name: Prepare isolated scan fixture
         run: |
           set -euo pipefail
@@ -314,6 +527,24 @@ jobs:
           echo "$memory" | jq -e '.heapMaxBytes > 0 and .discoveredFiles >= 1'
           test "$(docker exec home-ktv-ci-app sh -c 'sed -n "s/^Uid:[[:space:]]*//p" /proc/1/status | cut -f1')" -ne 0
           docker stats --no-stream home-ktv-ci-app
+      - name: Promote verified candidate digest to release tags
+        env:
+          CANDIDATE_REF: ${{ env.IMAGE_NAME }}@${{ steps.publish_image.outputs.digest }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          UNSTABLE: ${{ needs.prepare.outputs.unstable }}
+        run: |
+          set -euo pipefail
+          if [[ "$UNSTABLE" == "true" ]]; then
+            docker buildx imagetools create \
+              --tag "${IMAGE_NAME}:${RELEASE_TAG}" \
+              --tag "${IMAGE_NAME}:unstable" \
+              "$CANDIDATE_REF"
+          else
+            docker buildx imagetools create \
+              --tag "${IMAGE_NAME}:${RELEASE_TAG}" \
+              --tag "${IMAGE_NAME}:latest" \
+              "$CANDIDATE_REF"
+          fi
       - name: Show candidate logs on failure
         if: failure()
         run: docker compose -f docker-compose.ci.yml logs --no-color
@@ -321,77 +552,30 @@ jobs:
         if: always()
         run: docker compose -f docker-compose.ci.yml down -v --remove-orphans
 
-  image:
-    name: Publish image with TV APKs
-    runs-on: ubuntu-latest
-    needs: [release-meta, backend-release-gate, large-scan-gate, docker-runtime-test, android-tv]
-    timeout-minutes: 45
-    outputs:
-      image_digest: ${{ steps.publish_image.outputs.digest }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Download signed TV APKs
-        uses: actions/download-artifact@v4
-        with:
-          name: home-ktv-tv-${{ needs.release-meta.outputs.artifact_version }}-release
-          path: downloaded-apks
-      - name: Add TV APKs to Docker build context
-        run: |
-          mkdir -p dist/tv-apk
-          cp "downloaded-apks/home-ktv-tv-${{ needs.release-meta.outputs.version_name }}-armeabi-v7a.apk" dist/tv-apk/
-          cp "downloaded-apks/home-ktv-tv-${{ needs.release-meta.outputs.version_name }}-arm64-v8a.apk" dist/tv-apk/
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
-        id: metadata
-        with:
-          images: ${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=${{ needs.release-meta.outputs.release_tag }}
-            type=raw,value=unstable,enable=${{ needs.release-meta.outputs.unstable == 'true' }}
-            type=raw,value=latest,enable=${{ needs.release-meta.outputs.unstable != 'true' }}
-      - uses: docker/build-push-action@v6
-        id: publish_image
-        with:
-          context: .
-          file: backend/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          build-args: |
-            BASE_REGISTRY=docker.io
-            KTV_RELEASE_VERSION=${{ needs.release-meta.outputs.version_name }}
-            KTV_RELEASE_VERSION_CODE=${{ needs.release-meta.outputs.version_code }}
-            KTV_GIT_SHA=${{ github.sha }}
-            KTV_BUILD_TIME=${{ github.run_started_at }}
-          tags: ${{ steps.metadata.outputs.tags }}
-          labels: ${{ steps.metadata.outputs.labels }}
-
   github-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: [release-meta, android-tv, image]
+    needs: [prepare, android-tv, image]
+    if: |
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.android-tv.result == 'success' &&
+      needs.image.result == 'success'
     steps:
       - uses: actions/checkout@v4
       - name: Download APK artifacts
         uses: actions/download-artifact@v4
         with:
-          name: home-ktv-tv-${{ needs.release-meta.outputs.artifact_version }}-release
+          name: home-ktv-tv-${{ needs.prepare.outputs.artifact_version }}-release
           path: release-assets
       - name: Generate release evidence manifest
         run: >-
           python scripts/release_manifest.py build
           --repository .
           --output release-assets/release-manifest.json
-          --release-tag "${{ needs.release-meta.outputs.release_tag }}"
-          --version "${{ needs.release-meta.outputs.version_name }}"
-          --channel "${{ needs.release-meta.outputs.channel }}"
+          --release-tag "${{ needs.prepare.outputs.release_tag }}"
+          --version "${{ needs.prepare.outputs.version_name }}"
+          --channel "${{ needs.prepare.outputs.channel }}"
           --source-sha "${{ github.sha }}"
           --build-time "${{ github.run_started_at }}"
           --image-ref "ghcr.io/aimeng001/ktv-home@${{ needs.image.outputs.image_digest }}"
@@ -399,11 +583,11 @@ jobs:
       - name: Publish GitHub Release assets
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.release-meta.outputs.release_tag }}
-          name: Home KTV ${{ needs.release-meta.outputs.release_tag }} (${{ needs.release-meta.outputs.channel }})
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          name: Home KTV ${{ needs.prepare.outputs.release_tag }} (${{ needs.prepare.outputs.channel }})
           generate_release_notes: true
-          prerelease: ${{ needs.release-meta.outputs.unstable == 'true' }}
-          make_latest: ${{ needs.release-meta.outputs.unstable != 'true' }}
+          prerelease: ${{ needs.prepare.outputs.unstable == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.unstable != 'true' }}
           files: |
             release-assets/*.apk
             release-assets/release-manifest.json

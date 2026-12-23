@@ -1,0 +1,38 @@
+# syntax=docker/dockerfile:1.7
+# Thin release image built directly on top of the prebuilt runtime base image
+# and the extracted Spring Boot layout compiled once on the native runner.
+
+ARG RUNTIME_BASE_IMAGE=ghcr.io/aimeng001/ktv-home-base:latest
+FROM ${RUNTIME_BASE_IMAGE}
+
+WORKDIR /app
+ENV KTV_DATA_PATH=/data
+
+# Copy immutable assets and dependency libs before app.jar so normal code releases
+# only upload/pull the small app.jar layer.
+COPY --chown=ktv:ktv --chmod=0444 backend/src/main/resources/vision/ /app/vision/
+COPY --chmod=0555 backend/docker-entrypoint.sh /usr/local/bin/home-ktv-entrypoint
+COPY --chown=ktv:ktv build-artifact/extracted/lib /app/extracted/lib
+COPY --chown=ktv:ktv build-artifact/extracted/home-ktv-server.jar /app/extracted/app.jar
+
+# Keep per-release metadata at the very end so changing version/SHA/timestamp never
+# invalidates any filesystem layer above.
+ARG KTV_RELEASE_VERSION=0.1.0-dev
+ARG KTV_TV_APK_VERSION=0.1.0-dev
+ARG KTV_RELEASE_VERSION_CODE=1
+ARG KTV_GIT_SHA=unknown
+ARG KTV_BUILD_TIME=unknown
+
+ENV KTV_RELEASE_VERSION=${KTV_RELEASE_VERSION} \
+    KTV_RELEASE_VERSION_CODE=${KTV_RELEASE_VERSION_CODE} \
+    KTV_BUILD_GIT_SHA=${KTV_GIT_SHA} \
+    KTV_BUILD_TIME=${KTV_BUILD_TIME} \
+    KTV_RELEASE_ARMEABI_V7A_APK=classpath:/static/tv-apk/home-ktv-tv-${KTV_TV_APK_VERSION}-armeabi-v7a.apk \
+    KTV_RELEASE_ARM64_V8A_APK=classpath:/static/tv-apk/home-ktv-tv-${KTV_TV_APK_VERSION}-arm64-v8a.apk
+
+LABEL org.opencontainers.image.version="${KTV_RELEASE_VERSION}" \
+      org.opencontainers.image.revision="${KTV_GIT_SHA}" \
+      org.opencontainers.image.created="${KTV_BUILD_TIME}"
+
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/home-ktv-entrypoint"]

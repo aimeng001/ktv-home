@@ -12,6 +12,7 @@ public class ArtistProfileAsyncConfig {
         executor.setCorePoolSize(1);
         executor.setMaxPoolSize(1);
         executor.setQueueCapacity(2);
+        executor.setDaemon(true);
         executor.setThreadNamePrefix("artist-profile-");
         executor.initialize();
         return executor;
