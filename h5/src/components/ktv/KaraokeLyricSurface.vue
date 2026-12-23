@@ -24,11 +24,11 @@
         <span class="lyric-text-wrap" :style="lineWrapStyle(topLine?.text)">
           <span class="text-pending">{{ topLine?.text || '\u00A0' }}</span>
           <span
-            v-if="topIsActive && topSweepPercent > 0"
+            v-if="topIsActive && topLine"
+            ref="topSweepEl"
             class="sweep-fill"
-            :style="{ clipPath: `inset(0 ${100 - topSweepPercent}% 0 0)` }"
           >
-            {{ topLine?.text || '' }}
+            {{ topLine.text }}
           </span>
         </span>
       </div>
@@ -40,11 +40,11 @@
         <span class="lyric-text-wrap" :style="lineWrapStyle(bottomLine?.text)">
           <span class="text-pending">{{ bottomLine?.text || '\u00A0' }}</span>
           <span
-            v-if="bottomIsActive && bottomSweepPercent > 0"
+            v-if="bottomIsActive && bottomLine"
+            ref="bottomSweepEl"
             class="sweep-fill"
-            :style="{ clipPath: `inset(0 ${100 - bottomSweepPercent}% 0 0)` }"
           >
-            {{ bottomLine?.text || '' }}
+            {{ bottomLine.text }}
           </span>
         </span>
       </div>
@@ -53,31 +53,56 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 const PRELOAD_HOLD_MS = 500
 const DEFAULT_LINE_DURATION_MS = 4500
+const MAX_MEDIA_EXTRAPOLATION_MS = 120
+const MAX_FALLBACK_EXTRAPOLATION_MS = 1500
+const SWEEP_BLEED_PX = 20
 
 const props = defineProps({
   lyricLines: { type: Array, default: () => [] },
   positionMs: { type: Number, default: 0 },
-  isPlaying: { type: Boolean, default: false }
+  isPlaying: { type: Boolean, default: false },
+  getMediaTimeMs: { type: Function, default: null }
 })
 
 const surfaceEl = ref(null)
+const topSweepEl = ref(null)
+const bottomSweepEl = ref(null)
 const containerWidth = ref(0)
+const baseFontPx = ref(56)
 let resizeObserver = null
 let measureCtx = null
+let lastMeasuredFontPx = 0
+let rafId = null
+
+function nowMs() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now()
+}
+
+// 60fps 高精度时钟锚点（不驱动全局响应式渲染，仅通过 rAF 直接写 DOM clip-path）
+let anchorPosMs = Number(props.positionMs) || 0
+let anchorWallMs = nowMs()
+let lastMediaMs = null
+let lastMediaChangeWallMs = 0
+let currentRenderedPosMs = anchorPosMs
 
 function getMeasureCtx() {
-  if (measureCtx) return measureCtx
+  const fontPx = Math.max(24, Math.round(baseFontPx.value || 56))
+  if (measureCtx && lastMeasuredFontPx === fontPx) return measureCtx
   if (typeof document === 'undefined') return null
   try {
-    const canvas = document.createElement('canvas')
-    const ctx = canvas?.getContext?.('2d')
-    if (ctx) {
-      ctx.font = '800 italic 38px "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
-      measureCtx = ctx
+    if (!measureCtx) {
+      const canvas = document.createElement('canvas')
+      measureCtx = canvas?.getContext?.('2d') || null
+    }
+    if (measureCtx) {
+      measureCtx.font = `900 italic ${fontPx}px "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif`
+      lastMeasuredFontPx = fontPx
     }
   } catch {
     return null
@@ -103,13 +128,14 @@ function measureTextWidth(text) {
   for (const ch of value) {
     width += estimateCharWidth(ch)
   }
-  return width * 38
+  return width * (baseFontPx.value || 56)
 }
 
 function lineWrapStyle(text) {
   const raw = String(text || '')
   if (!raw || !containerWidth.value) return undefined
-  const avail = Math.max(200, containerWidth.value - 96)
+  const padTotal = containerWidth.value >= 900 ? 48 : 24
+  const avail = Math.max(200, containerWidth.value - padTotal)
   const w = measureTextWidth(raw)
   if (w <= avail) return undefined
   const scale = Math.max(0.55, Math.min(1, avail / w))
@@ -153,158 +179,298 @@ function findCurrentIndex(lines, pos) {
   return result
 }
 
-const activeIndex = computed(() => findCurrentIndex(props.lyricLines, props.positionMs))
-
-/**
- * 经典 KTV 包厢奇偶固定双槽位调度：
- * - 上行（偶数索引 0,2,4…）左对齐
- * - 下行（奇数索引 1,3,5…）右对齐
- * - 正在唱的行绝不跳换槽位；上一句保留约 500ms 后再预加载下一待唱句
- */
-const slotIndices = computed(() => {
-  const lines = props.lyricLines
-  if (!lines || !lines.length) {
-    return { topIdx: -1, bottomIdx: -1, topActive: false, bottomActive: false }
-  }
-  const idx = activeIndex.value
-  if (idx < 0) {
-    return { topIdx: 0, bottomIdx: lines.length > 1 ? 1 : -1, topActive: false, bottomActive: false }
-  }
-  const start = lineStartMs(lines[idx])
-  const end = lineEndMs(lines, idx)
-  const dur = Math.max(1, end - start)
-  const shouldPreload = idx === 0
-    || props.positionMs >= start + PRELOAD_HOLD_MS
-    || props.positionMs >= start + dur * 0.4
-  const hasNext = idx + 1 < lines.length
-  const nextIdx = hasNext ? idx + 1 : -1
-
-  if (idx % 2 === 0) {
-    return {
-      topIdx: idx,
-      bottomIdx: shouldPreload ? nextIdx : idx - 1,
-      topActive: true,
-      bottomActive: false
+const lineAnchorsCache = computed(() => {
+  const lines = props.lyricLines || []
+  return lines.map((line, index) => {
+    const start = lineStartMs(line)
+    const end = lineEndMs(lines, index)
+    if (!Array.isArray(line?.words) || line.words.length === 0) {
+      return { start, end, totalWidth: 0, words: null }
     }
-  }
-  return {
-    topIdx: shouldPreload ? nextIdx : idx - 1,
-    bottomIdx: idx,
-    topActive: false,
-    bottomActive: true
-  }
+    const words = []
+    let cum = 0
+    for (let i = 0; i < line.words.length; i++) {
+      const w = line.words[i]
+      const width = Math.max(1, measureTextWidth(w?.text || ' '))
+      const wStart = Number(w?.startMs ?? w?.time ?? start)
+      const nextWord = line.words[i + 1]
+      const wEnd = nextWord ? Number(nextWord?.startMs ?? nextWord?.time ?? end) : end
+      words.push({ wStart, wEnd, width, startX: cum })
+      cum += width
+    }
+    return { start, end, totalWidth: Math.max(1, cum), words }
+  })
 })
 
+function computeSlotState(pos) {
+  const lines = props.lyricLines
+  if (!lines || !lines.length) {
+    return { topIdx: -1, bottomIdx: -1, topActive: false, bottomActive: false, dots: 0, align: 'left' }
+  }
+  const idx = findCurrentIndex(lines, pos)
+  let topIdx = -1
+  let bottomIdx = -1
+  let topActive = false
+  let bottomActive = false
+
+  if (idx < 0) {
+    topIdx = 0
+    bottomIdx = lines.length > 1 ? 1 : -1
+  } else {
+    const start = lineStartMs(lines[idx])
+    const end = lineEndMs(lines, idx)
+    const dur = Math.max(1, end - start)
+    const shouldPreload = idx === 0
+      || pos >= start + PRELOAD_HOLD_MS
+      || pos >= start + dur * 0.4
+    const nextIdx = idx + 1 < lines.length ? idx + 1 : -1
+    if (idx % 2 === 0) {
+      topIdx = idx
+      bottomIdx = shouldPreload ? nextIdx : idx - 1
+      topActive = true
+    } else {
+      topIdx = shouldPreload ? nextIdx : idx - 1
+      bottomIdx = idx
+      bottomActive = true
+    }
+  }
+
+  let dots = 0
+  let align = 'left'
+  if (props.isPlaying) {
+    const firstStart = lineStartMs(lines[0])
+    if (firstStart >= 3000 && pos < firstStart && pos >= firstStart - 4000) {
+      const remainMs = firstStart - pos
+      dots = remainMs > 3000 ? 1 : remainMs > 2000 ? 2 : remainMs > 1000 ? 3 : 4
+      align = 'left'
+    } else if (idx >= 0 && idx < lines.length - 1) {
+      const cur = lines[idx]
+      const nextIdx = idx + 1
+      const next = lines[nextIdx]
+      const explicitCurEnd = Number(cur?.endMs)
+      const curEnd = Number.isFinite(explicitCurEnd) && explicitCurEnd > lineStartMs(cur)
+        ? explicitCurEnd
+        : lineStartMs(cur) + 3000
+      const nextStart = lineStartMs(next)
+      if (nextStart - curEnd >= 8000 && pos >= curEnd && pos >= nextStart - 4000 && pos < nextStart) {
+        const remainMs = nextStart - pos
+        dots = remainMs > 3000 ? 1 : remainMs > 2000 ? 2 : remainMs > 1000 ? 3 : 4
+        align = nextIdx % 2 === 0 ? 'left' : 'right'
+      }
+    }
+  }
+
+  return { topIdx, bottomIdx, topActive, bottomActive, dots, align }
+}
+
+const slotState = ref(computeSlotState(props.positionMs))
+
+function syncDiscreteState(pos) {
+  const next = computeSlotState(pos)
+  const cur = slotState.value
+  if (
+    cur.topIdx !== next.topIdx
+    || cur.bottomIdx !== next.bottomIdx
+    || cur.topActive !== next.topActive
+    || cur.bottomActive !== next.bottomActive
+    || cur.dots !== next.dots
+    || cur.align !== next.align
+  ) {
+    slotState.value = next
+    return true
+  }
+  return false
+}
+
 const topLine = computed(() => {
-  const idx = slotIndices.value.topIdx
+  const idx = slotState.value.topIdx
   return idx >= 0 && idx < props.lyricLines.length ? props.lyricLines[idx] : null
 })
 
 const bottomLine = computed(() => {
-  const idx = slotIndices.value.bottomIdx
+  const idx = slotState.value.bottomIdx
   return idx >= 0 && idx < props.lyricLines.length ? props.lyricLines[idx] : null
 })
 
-const topIsActive = computed(() => slotIndices.value.topActive)
-const bottomIsActive = computed(() => slotIndices.value.bottomActive)
+const topIsActive = computed(() => slotState.value.topActive)
+const bottomIsActive = computed(() => slotState.value.bottomActive)
+const countdownProgress = computed(() => slotState.value.dots)
+const countdownAlign = computed(() => slotState.value.align)
 
-function computeSweepPercent(index) {
-  if (index < 0 || index >= props.lyricLines.length) return 0
-  const line = props.lyricLines[index]
-  if (!line) return 0
-  const start = lineStartMs(line)
-  const end = lineEndMs(props.lyricLines, index)
-  const pos = props.positionMs
+function computeSweepPercent(index, pos) {
+  const meta = lineAnchorsCache.value[index]
+  if (!meta) return 0
+  if (pos <= meta.start) return 0
+  if (pos >= meta.end) return 100
 
-  if (pos <= start) return 0
-  if (pos >= end) return 100
-
-  // 1. 逐字增强 LRC：按真实字宽比例精确扫光（Canvas measureText 兜底字符宽权重）
-  if (Array.isArray(line.words) && line.words.length > 0) {
-    const widths = line.words.map(w => Math.max(1, measureTextWidth(w?.text || ' ')))
-    const totalWidth = widths.reduce((sum, w) => sum + w, 0)
+  // 1. 逐字增强 LRC：使用预缓存字宽锚点 O(N) 纯数值计算（零 measureText / 零分配）
+  if (meta.words && meta.words.length > 0) {
     let sungWidth = 0
-    for (let i = 0; i < line.words.length; i++) {
-      const w = line.words[i]
-      const wStart = Number(w?.startMs ?? w?.time ?? start)
-      const nextWord = line.words[i + 1]
-      const wEnd = nextWord ? Number(nextWord?.startMs ?? nextWord?.time ?? end) : end
-      if (pos >= wEnd) {
-        sungWidth += widths[i]
-      } else if (pos > wStart) {
-        const frac = (pos - wStart) / Math.max(1, wEnd - wStart)
-        sungWidth += widths[i] * Math.max(0, Math.min(1, frac))
+    for (let i = 0; i < meta.words.length; i++) {
+      const w = meta.words[i]
+      if (pos >= w.wEnd) {
+        sungWidth = w.startX + w.width
+      } else if (pos > w.wStart) {
+        const frac = (pos - w.wStart) / Math.max(1, w.wEnd - w.wStart)
+        sungWidth = w.startX + w.width * Math.max(0, Math.min(1, frac))
         break
       } else {
         break
       }
     }
-    return Math.max(0, Math.min(100, Math.round((sungWidth / Math.max(1, totalWidth)) * 1000) / 10))
+    return Math.max(0, Math.min(100, (sungWidth / meta.totalWidth) * 100))
   }
 
   // 2. 传统行级 LRC：按行起止毫秒匀速平滑扫光
-  const duration = Math.max(1, end - start)
-  const ratio = (pos - start) / duration
-  return Math.max(0, Math.min(100, Math.round(ratio * 1000) / 10))
+  const duration = Math.max(1, meta.end - meta.start)
+  return Math.max(0, Math.min(100, ((pos - meta.start) / duration) * 100))
 }
 
-const topSweepPercent = computed(() => topIsActive.value ? computeSweepPercent(slotIndices.value.topIdx) : 0)
-const bottomSweepPercent = computed(() => bottomIsActive.value ? computeSweepPercent(slotIndices.value.bottomIdx) : 0)
+function formatSweepClipPath(percent) {
+  if (percent <= 0) return `inset(-${SWEEP_BLEED_PX}px 100% -${SWEEP_BLEED_PX}px -${SWEEP_BLEED_PX}px)`
+  if (percent >= 100) return `inset(-${SWEEP_BLEED_PX}px -${SWEEP_BLEED_PX}px -${SWEEP_BLEED_PX}px -${SWEEP_BLEED_PX}px)`
+  const rightPct = Number((100 - percent).toFixed(3))
+  return `inset(-${SWEEP_BLEED_PX}px ${rightPct}% -${SWEEP_BLEED_PX}px -${SWEEP_BLEED_PX}px)`
+}
 
-/**
- * 4 颗准备倒计时圆点：
- * - 前奏：首句 >= 3s 且在首句前 4s 内
- * - 间奏：两句间隔 >= 8s 且在下一句前 4s 内
- */
-const countdownInfo = computed(() => {
-  if (!props.isPlaying || !props.lyricLines || !props.lyricLines.length) {
-    return { dots: 0, align: 'left' }
+function applySweepDom(pos) {
+  const cur = slotState.value
+  if (topSweepEl.value) {
+    const pct = cur.topActive ? computeSweepPercent(cur.topIdx, pos) : 0
+    topSweepEl.value.style.clipPath = formatSweepClipPath(pct)
+    topSweepEl.value.style.visibility = pct > 0 ? 'visible' : 'hidden'
   }
-  const pos = props.positionMs
-  const first = props.lyricLines[0]
-  const firstStart = lineStartMs(first)
-
-  if (firstStart >= 3000 && pos < firstStart && pos >= firstStart - 4000) {
-    const remainMs = firstStart - pos
-    const dots = remainMs > 3000 ? 1 : remainMs > 2000 ? 2 : remainMs > 1000 ? 3 : 4
-    return { dots, align: 'left' }
+  if (bottomSweepEl.value) {
+    const pct = cur.bottomActive ? computeSweepPercent(cur.bottomIdx, pos) : 0
+    bottomSweepEl.value.style.clipPath = formatSweepClipPath(pct)
+    bottomSweepEl.value.style.visibility = pct > 0 ? 'visible' : 'hidden'
   }
+}
 
-  if (activeIndex.value >= 0 && activeIndex.value < props.lyricLines.length - 1) {
-    const cur = props.lyricLines[activeIndex.value]
-    const nextIdx = activeIndex.value + 1
-    const next = props.lyricLines[nextIdx]
-    const explicitCurEnd = Number(cur?.endMs)
-    const curEnd = Number.isFinite(explicitCurEnd) && explicitCurEnd > lineStartMs(cur)
-      ? explicitCurEnd
-      : lineStartMs(cur) + 3000
-    const nextStart = lineStartMs(next)
-    if (nextStart - curEnd >= 8000 && pos >= curEnd && pos >= nextStart - 4000 && pos < nextStart) {
-      const remainMs = nextStart - pos
-      const dots = remainMs > 3000 ? 1 : remainMs > 2000 ? 2 : remainMs > 1000 ? 3 : 4
-      return { dots, align: nextIdx % 2 === 0 ? 'left' : 'right' }
+function samplePlaybackPosMs(now) {
+  if (props.isPlaying && typeof props.getMediaTimeMs === 'function') {
+    const mediaMs = props.getMediaTimeMs()
+    if (typeof mediaMs === 'number' && Number.isFinite(mediaMs) && mediaMs >= 0) {
+      if (lastMediaMs === null || Math.abs(mediaMs - lastMediaMs) >= 0.5) {
+        lastMediaMs = mediaMs
+        lastMediaChangeWallMs = now
+        anchorPosMs = mediaMs
+        anchorWallMs = now
+        return mediaMs
+      }
+      // 硬件解码器两帧之间若返回相同 currentTime，短窗内用单调时钟平滑外推，确保 60fps 丝滑无顿挫
+      const extrapolated = Math.min(MAX_MEDIA_EXTRAPOLATION_MS, Math.max(0, now - lastMediaChangeWallMs))
+      return mediaMs + extrapolated
     }
   }
+  if (!props.isPlaying) return anchorPosMs
+  const delta = Math.max(0, Math.min(MAX_FALLBACK_EXTRAPOLATION_MS, now - anchorWallMs))
+  return anchorPosMs + delta
+}
 
-  return { dots: 0, align: 'left' }
+function applyFrame(pos) {
+  currentRenderedPosMs = pos
+  const changed = syncDiscreteState(pos)
+  if (changed) {
+    nextTick(() => applySweepDom(currentRenderedPosMs))
+  } else {
+    applySweepDom(pos)
+  }
+}
+
+function stopRaf() {
+  if (rafId != null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(rafId)
+  }
+  rafId = null
+}
+
+function tickRaf() {
+  rafId = null
+  if (!props.isPlaying || (typeof document !== 'undefined' && document.hidden)) return
+  if (props.lyricLines && props.lyricLines.length) {
+    applyFrame(samplePlaybackPosMs(nowMs()))
+  }
+  if (props.isPlaying && typeof requestAnimationFrame === 'function') {
+    rafId = requestAnimationFrame(tickRaf)
+  }
+}
+
+function startRaf() {
+  if (rafId != null) return
+  if (!props.isPlaying || !props.lyricLines?.length) return
+  if (typeof document !== 'undefined' && document.hidden) return
+  if (typeof requestAnimationFrame !== 'function') return
+  rafId = requestAnimationFrame(tickRaf)
+}
+
+function resetClockToProp(pos, { force = false } = {}) {
+  const safePos = Number.isFinite(Number(pos)) ? Math.max(0, Number(pos)) : 0
+  const now = nowMs()
+  // 当播放器实时媒体时钟在线且与低频上报值偏差小于 250ms 时，避免 900ms 周期上报引发微回跳抖动
+  if (!force && props.isPlaying && typeof props.getMediaTimeMs === 'function') {
+    const mediaMs = props.getMediaTimeMs()
+    if (typeof mediaMs === 'number' && Number.isFinite(mediaMs) && mediaMs >= 0 && Math.abs(mediaMs - safePos) < 250) {
+      return
+    }
+  }
+  anchorPosMs = safePos
+  anchorWallMs = now
+  lastMediaMs = null
+  lastMediaChangeWallMs = now
+  applyFrame(safePos)
+}
+
+watch(() => props.positionMs, (pos) => {
+  resetClockToProp(pos)
 })
 
-const countdownProgress = computed(() => countdownInfo.value.dots)
-const countdownAlign = computed(() => countdownInfo.value.align)
+watch([() => props.lyricLines, () => props.isPlaying], () => {
+  resetClockToProp(props.positionMs, { force: true })
+  if (props.isPlaying) startRaf()
+  else stopRaf()
+})
+
+function onVisibilityChange() {
+  if (typeof document !== 'undefined' && document.hidden) {
+    stopRaf()
+  } else if (props.isPlaying) {
+    resetClockToProp(samplePlaybackPosMs(nowMs()), { force: true })
+    startRaf()
+  }
+}
 
 function syncWidth() {
   containerWidth.value = surfaceEl.value?.clientWidth || 0
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const lineEl = surfaceEl.value?.querySelector?.('.lyric-line')
+    const computedPx = lineEl ? parseFloat(window.getComputedStyle(lineEl).fontSize) : NaN
+    if (Number.isFinite(computedPx) && computedPx >= 16) {
+      baseFontPx.value = computedPx
+      return
+    }
+  }
+  baseFontPx.value = containerWidth.value > 0 && containerWidth.value < 900 ? 40 : 56
 }
 
 onMounted(() => {
   syncWidth()
+  applySweepDom(currentRenderedPosMs)
   if (typeof ResizeObserver !== 'undefined' && surfaceEl.value) {
     resizeObserver = new ResizeObserver(syncWidth)
     resizeObserver.observe(surfaceEl.value)
   }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+  }
+  startRaf()
 })
 
 onBeforeUnmount(() => {
+  stopRaf()
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+  }
   resizeObserver?.disconnect()
   resizeObserver = null
 })
@@ -321,18 +487,19 @@ onBeforeUnmount(() => {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   width: 100%;
-  padding: 28px 48px 0;
+  padding: 46px 24px 14px;
+  overflow: visible;
 }
 
 .lyric-line {
   position: relative;
-  font-size: 38px;
-  line-height: 1.24;
+  font-size: clamp(46px, 4.4vw, 68px);
+  line-height: 1.18;
   font-weight: 900;
   font-style: italic;
-  letter-spacing: 1.2px;
+  letter-spacing: 1.4px;
   white-space: nowrap;
   transition: opacity 0.18s ease;
 }
@@ -361,16 +528,16 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-/* 未唱：纯白字 + 厚黑描边，强对比压制任何明亮 MV 画面 */
+/* 未唱：纯白字 + 等比厚黑描边，强对比压制任何明亮 MV 画面 */
 .text-pending {
   display: inline-block;
   color: #ffffff;
   paint-order: stroke fill;
-  -webkit-text-stroke: 5px rgba(0, 0, 0, 0.92);
-  text-shadow: 0 3px 10px rgba(0, 0, 0, 0.85);
+  -webkit-text-stroke: 0.14em rgba(0, 0, 0, 0.92);
+  text-shadow: 0 3px 12px rgba(0, 0, 0, 0.88);
 }
 
-/* 已唱：经典 KTV 亮蓝 #29A9FF +  crisp 白色内描边 + 深黑外阴影 */
+/* 已唱：经典 KTV 亮蓝 #29A9FF + 深蓝外描边 + GPU 独立合成层（无 transition 冲突，60fps 丝滑扫光） */
 .sweep-fill {
   position: absolute;
   top: 0;
@@ -378,13 +545,13 @@ onBeforeUnmount(() => {
   color: #29a9ff;
   white-space: nowrap;
   pointer-events: none;
-  contain: layout style;
   paint-order: stroke fill;
-  -webkit-text-stroke: 5px #0b2442;
+  -webkit-text-stroke: 0.14em #0b2442;
   text-shadow:
-    0 0 12px rgba(41, 169, 255, 0.55),
-    0 3px 10px rgba(0, 0, 0, 0.85);
-  transition: clip-path 0.05s linear;
+    0 0 14px rgba(41, 169, 255, 0.58),
+    0 3px 12px rgba(0, 0, 0, 0.88);
+  will-change: clip-path;
+  transform: translateZ(0);
 }
 
 .lyric-line.empty {
@@ -393,21 +560,29 @@ onBeforeUnmount(() => {
 
 @media (max-width: 899px) {
   .lyric-line {
-    font-size: 24px;
-  }
-  .text-pending,
-  .sweep-fill {
-    -webkit-text-stroke-width: 3px;
+    font-size: clamp(32px, 4.8vw, 48px);
+    letter-spacing: 1px;
   }
   .karaoke-duo-stage {
-    padding: 24px 16px 0;
+    padding: 36px 12px 10px;
     gap: 6px;
+  }
+}
+
+@media (max-height: 520px) {
+  .lyric-line {
+    font-size: clamp(30px, 9.2vh, 46px);
+    letter-spacing: 1px;
+  }
+  .karaoke-duo-stage {
+    padding: 34px 16px 8px;
+    gap: 4px;
   }
 }
 
 .karaoke-countdown {
   position: absolute;
-  top: 0;
+  top: 10px;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -416,19 +591,23 @@ onBeforeUnmount(() => {
 }
 
 .karaoke-countdown.align-left {
-  left: 48px;
+  left: 24px;
 }
 
 .karaoke-countdown.align-right {
-  right: 48px;
+  right: 24px;
 }
 
 @media (max-width: 899px) {
   .karaoke-countdown.align-left {
-    left: 16px;
+    left: 12px;
   }
   .karaoke-countdown.align-right {
-    right: 16px;
+    right: 12px;
+  }
+  .countdown-dot {
+    width: 14px;
+    height: 14px;
   }
 }
 

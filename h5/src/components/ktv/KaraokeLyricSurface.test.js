@@ -122,4 +122,67 @@ describe('KaraokeLyricSurface 经典 KTV 奇偶双槽位卡拉OK歌词', () => {
     const style = root.querySelector('.slot-top .sweep-fill').getAttribute('style') || ''
     expect(style).toContain('75%')
   })
+
+  it('通过 getMediaTimeMs 驱动 60fps 丝滑扫光且在解码器帧时间戳未推进时短窗平滑外推', async () => {
+    const lines = [
+      { startMs: 1000, endMs: 5000, text: '丝滑扫光测试' },
+      { startMs: 5000, endMs: 9000, text: '下一句' }
+    ]
+    const rafQueue = []
+    const origRaf = globalThis.requestAnimationFrame
+    const origCancel = globalThis.cancelAnimationFrame
+    const origNow = performance.now.bind(performance)
+    let fakeNow = 1000
+    let mediaMs = 2000
+    performance.now = () => fakeNow
+    globalThis.requestAnimationFrame = (cb) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    }
+    globalThis.cancelAnimationFrame = () => {}
+
+    try {
+      app = createApp(KaraokeLyricSurface, {
+        lyricLines: lines,
+        positionMs: 2000,
+        isPlaying: true,
+        getMediaTimeMs: () => mediaMs
+      })
+      app.mount(root)
+      await nextTick()
+
+      // 第 1 帧锚定 mediaMs = 2000 (25% -> right 75%)
+      rafQueue.shift()()
+      const sweepEl = root.querySelector('.slot-top .sweep-fill')
+      expect(sweepEl.style.clipPath).toContain('75%')
+
+      // 模拟硬件解码器 currentTime 暂未推进 40ms：短窗平滑外推到 2040ms (26% -> right 74%)
+      fakeNow = 1040
+      rafQueue.shift()()
+      expect(sweepEl.style.clipPath).toContain('74%')
+
+      // 模拟真实媒体时钟跳到 3000ms (50% -> right 50%)
+      fakeNow = 1056
+      mediaMs = 3000
+      rafQueue.shift()()
+      expect(sweepEl.style.clipPath).toContain('50%')
+    } finally {
+      performance.now = origNow
+      globalThis.requestAnimationFrame = origRaf
+      globalThis.cancelAnimationFrame = origCancel
+    }
+  })
+
+  it('播放前倒计时容器位于 stage 安全内边距内且不裁剪顶部圆点', async () => {
+    const lines = [
+      { startMs: 5000, endMs: 9000, text: '前奏测试' },
+      { startMs: 9500, endMs: 14000, text: '第二句' }
+    ]
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 2500, isPlaying: true })
+    app.mount(root)
+    await nextTick()
+
+    expect(root.querySelectorAll('.countdown-dot.active').length).toBe(2)
+    expect(root.querySelector('.slot-top .sweep-fill')).toBeNull()
+  })
 })

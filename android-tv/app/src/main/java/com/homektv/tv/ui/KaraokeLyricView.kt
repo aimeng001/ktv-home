@@ -26,7 +26,7 @@ class KaraokeLyricView @JvmOverloads constructor(
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.LEFT
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD_ITALIC)
-        textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 42f, resources.displayMetrics)
+        textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 50f, resources.displayMetrics)
         style = Paint.Style.FILL
     }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -36,7 +36,7 @@ class KaraokeLyricView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
-        strokeWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 4.5f, resources.displayMetrics)
+        strokeWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 5.5f, resources.displayMetrics)
         setShadowLayer(6f, 0f, 3f, 0xCC000000.toInt())
     }
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -125,7 +125,7 @@ class KaraokeLyricView @JvmOverloads constructor(
     }
 
     private fun countdownBandHeightPx(): Float =
-        if (reserveCountdownBand) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 24f, resources.displayMetrics) else 0f
+        if (reserveCountdownBand) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 28f, resources.displayMetrics) else 0f
 
     private fun horizontalPadPx(): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 12f, resources.displayMetrics)
@@ -156,7 +156,7 @@ class KaraokeLyricView @JvmOverloads constructor(
 
     private fun adjustTextSize(w: Int, h: Int) {
         if (h <= 0) return
-        val baseSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 42f, resources.displayMetrics)
+        val baseSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 50f, resources.displayMetrics)
         fillPaint.textSize = baseSize
         val fm = fillPaint.fontMetrics
         val textHeight = fm.descent - fm.ascent
@@ -204,8 +204,10 @@ class KaraokeLyricView @JvmOverloads constructor(
         if (lineActive) {
             val revealed = LyricSweepCalculator.offsetAt(position, cachedAnchors, totalWidth)
             if (revealed > 0f) {
+                val strokePad = strokePaint.strokeWidth + 8f
+                val clipRight = if (revealed >= totalWidth) left + totalWidth + strokePad else left + revealed + 2f
                 canvas.save()
-                canvas.clipRect(left - 6f, 0f, left + revealed + 2f, height.toFloat())
+                canvas.clipRect(left - strokePad, -strokePad, clipRight, height.toFloat() + strokePad)
                 strokePaint.color = activeStrokeColor
                 canvas.drawText(text, left, baseline, strokePaint)
                 fillPaint.color = activeColor
@@ -221,7 +223,8 @@ class KaraokeLyricView @JvmOverloads constructor(
         val radius = 6.5f * density
         val gap = 10f * density
         val pad = horizontalPadPx()
-        val cy = (countdownBandHeightPx() / 2f).coerceAtLeast(radius + 2f * density)
+        val activeOuter = radius * 1.2f + 1.6f * density
+        val cy = (countdownBandHeightPx() / 2f).coerceAtLeast(activeOuter + 1f * density)
         val totalDotsW = 4 * (radius * 2f) + 3 * gap
         val startX = if (countdownAlignRight) (width - pad - totalDotsW + radius) else (pad + radius)
         for (i in 0 until 4) {

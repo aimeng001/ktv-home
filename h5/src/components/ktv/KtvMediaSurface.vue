@@ -101,6 +101,7 @@
           :lyric-lines="lyricLines"
           :position-ms="displayPositionMs"
           :is-playing="player.isPlaying"
+          :get-media-time-ms="getLiveMediaTimeMs"
         />
       </div>
 
@@ -431,6 +432,17 @@ const effectiveMuted = computed(() => {
 })
 const durationMs = computed(() => song.value?.durationMs || detectedDurationMs.value || 0)
 const displayPositionMs = computed(() => scrubbingValue.value != null ? scrubbingValue.value : player.positionMs)
+
+function getLiveMediaTimeMs() {
+  if (scrubbingValue.value != null || awaitingMediaReload || isSeekingTranscode.value) return null
+  if (!shouldLoadVideoMedia.value || !streamSpec.value.url) return null
+  const el = videoEl.value
+  if (!el || el.paused || el.ended || el.readyState < 2) return null
+  const current = Number(el.currentTime)
+  if (!Number.isFinite(current) || current < 0) return null
+  const baseMs = streamSpec.value.liveTranscode ? Math.round((liveStartSec.value || 0) * 1000) : 0
+  return baseMs + current * 1000
+}
 const seekProgressPct = computed(() => (
   durationMs.value > 0
     ? Math.min(100, Math.max(0, (displayPositionMs.value / durationMs.value) * 100))
@@ -1513,18 +1525,21 @@ defineExpose({ unlockAudio })
 
 .fs-lyrics {
   position: absolute;
-  left: 8%;
-  right: 8%;
-  bottom: 190px;
-  height: 150px;
-  overflow: hidden;
+  left: 4%;
+  right: 4%;
+  bottom: 174px;
+  min-height: 150px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: visible;
   pointer-events: none;
   text-align: center;
   z-index: 3;
 }
 .fs-lyrics.audio-center {
-  bottom: 230px;
-  height: 220px;
+  bottom: 226px;
+  min-height: 220px;
 }
 .lyric-empty { margin-top: 50px; font-size: 13px; color: var(--dim); pointer-events: auto; }
 .lyric-empty button { color: var(--iktv-blue); text-decoration: underline; }
