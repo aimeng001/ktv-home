@@ -231,7 +231,7 @@ public class SongController {
     /**
      * 给封面响应加 1 天公共缓存。
      *
-     * 只在封面分支加：{@code serveFile} 同时服务歌词，歌词改了必须立刻生效。
+     * 只在封面分支加：歌词走 {@code serveNoCacheFile} 显式声明 {@code no-cache}，确保改完立刻生效。
      * 也不用「不可变」语义——封面会被重新刮削替换，1 天后自然过期即可。
      */
     private static ResponseEntity<Resource> cacheableCover(ResponseEntity<Resource> response) {

@@ -100,8 +100,8 @@ class SongControllerSecurityTest {
         ResponseEntity<Resource> lyric = controller.lyric(1L);
 
         assertThat(cover.getHeaders().getCacheControl()).contains("max-age=86400").contains("public");
-        // 歌词改了必须立刻生效；封面和歌词共用 serveFile，缓存只能加在封面分支。
-        assertThat(lyric.getHeaders().getCacheControl()).isNull();
+        // 歌词改了必须立刻生效：显式 no-cache（绝不继承封面的 1 天 public 缓存）。
+        assertThat(lyric.getHeaders().getCacheControl()).isEqualTo("no-cache");
     }
 
     @Test
