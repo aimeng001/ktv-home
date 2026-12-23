@@ -497,11 +497,11 @@ describe('KtvKioskView', () => {
     expect(localStorage.getItem('ktv_auto_fullscreen')).toBe('true')
 
     const lyricsToggle = root.querySelector('.lyrics-toggle')
-    expect(lyricsToggle?.textContent).toContain('已开启')
+    // 无外挂歌词或 KTV_VIDEO 硬字幕曲目默认屏蔽外挂字幕，支持单曲临时切换
+    expect(lyricsToggle?.textContent).toContain('已关闭')
     lyricsToggle.click()
     await nextTick()
-    expect(lyricsToggle.textContent).toContain('已关闭')
-    expect(localStorage.getItem('ktv_show_lyrics')).toBe('false')
+    expect(lyricsToggle.textContent).toContain('已开启')
 
     const wishInput = root.querySelector('input[placeholder="输入曲库缺少的歌名或歌手"]')
     wishInput.value = '夜曲'

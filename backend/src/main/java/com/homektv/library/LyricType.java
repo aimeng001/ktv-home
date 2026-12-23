@@ -12,9 +12,9 @@ public final class LyricType {
     public static final String NONE = "none";
 
     // 行首时间标签 [mm:ss.xx]
-    private static final Pattern LINE_TAG = Pattern.compile("\\[\\d{1,2}:\\d{2}(\\.\\d{1,3})?]");
-    // 逐字内联时间标签 <mm:ss.xx> （增强 LRC）
-    private static final Pattern WORD_TAG = Pattern.compile("<\\d{1,2}:\\d{2}(\\.\\d{1,3})?>");
+    private static final Pattern LINE_TAG = Pattern.compile("\\[\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?]");
+    // 逐字内联时间标签 <mm:ss.xx> 后紧跟实际文本（排除仅作为行尾结束锚点的尾部标签）
+    private static final Pattern WORD_TAG = Pattern.compile("<\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?>(?=[^\\r\\n<])");
 
     private LyricType() {}
 

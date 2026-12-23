@@ -63,6 +63,7 @@ import com.homektv.tv.player.PlaybackEngine
 import com.homektv.tv.player.PlaybackPitchResult
 import com.homektv.tv.player.PlaybackPitchStatus
 import com.homektv.tv.player.EffectPlayer
+import com.homektv.tv.player.KtvDualSlotScheduler
 import com.homektv.tv.player.LrcParser
 import com.homektv.tv.player.LyricLine
 import com.homektv.tv.player.MicrophoneMonitor
@@ -154,6 +155,7 @@ class MainActivity : AppCompatActivity(), KtvSocket.Listener {
     private var audioTrackCount: Int = 1
     private var lyricLines: List<LyricLine> = emptyList()
     private var lastLyricIndex = -1
+    private var currentSongIsHardSubKtv = false
     private var lastElapsedSecond = -1L
     private var lastAudioDurationSecond = -1L
     private val progressReportGate = ProgressReportGate()
@@ -1762,6 +1764,7 @@ class MainActivity : AppCompatActivity(), KtvSocket.Listener {
         currentPlaybackState = snapshot.state
         val lyricsPlaying = snapshot.state == "playing"
         binding.txtLyricPrevious.updatePlayback(engine?.currentPositionMs ?: 0L, lyricsPlaying)
+        binding.txtLyricBottom.updatePlayback(engine?.currentPositionMs ?: 0L, lyricsPlaying)
         audioOverlayBinding?.txtAudioLyricCurrent?.updatePlayback(engine?.currentPositionMs ?: 0L, lyricsPlaying)
         hasCurrentSong = snapshot.playing != null
         cachedQueueSnapshot = snapshot
@@ -1882,6 +1885,7 @@ class MainActivity : AppCompatActivity(), KtvSocket.Listener {
             currentAudioLayout = AudioLayout.normalStereo()
             engine?.stop()
             binding.txtLyricPrevious.stopAnimation()
+            binding.txtLyricBottom.stopAnimation()
             audioOverlayBinding?.txtAudioLyricCurrent?.stopAnimation()
             showStandby()
             return
@@ -1917,14 +1921,23 @@ class MainActivity : AppCompatActivity(), KtvSocket.Listener {
         val targetQueueId = playing.queueId
         activePlaybackLoadTicket = beginPlaybackLoad(targetQueueId)
         val audioMode = playing.song?.mediaType.equals("AUDIO", ignoreCase = true)
+        currentSongIsHardSubKtv = playing.song?.mediaType.equals("KTV_VIDEO", ignoreCase = true)
         lyricLines = emptyList()
         lastLyricIndex = -1
         binding.txtLyricPrevious.animate().cancel()
+        binding.txtLyricBottom.animate().cancel()
         binding.txtLyricCurrent.animate().cancel()
         binding.txtLyricPrevious.alpha = 1f
+        binding.txtLyricBottom.alpha = 1f
         binding.txtLyricCurrent.alpha = 1f
+        binding.txtLyricPrevious.setAlignment(com.homektv.tv.ui.KaraokeLyricView.Alignment.LEFT)
+        binding.txtLyricPrevious.setReserveCountdownBand(true)
+        binding.txtLyricBottom.setAlignment(com.homektv.tv.ui.KaraokeLyricView.Alignment.RIGHT)
         binding.txtLyricPrevious.stopAnimation()
+        binding.txtLyricBottom.stopAnimation()
+        binding.txtLyricBottom.visibility = View.GONE
         binding.txtLyricCurrent.text = ""
+        binding.txtLyricCurrent.visibility = View.GONE
         audioOverlayBinding?.txtAudioLyricCurrent?.stopAnimation()
         audioOverlayBinding?.txtAudioLyricNext?.text = ""
         showPlayer(audioMode)
@@ -2004,7 +2017,7 @@ class MainActivity : AppCompatActivity(), KtvSocket.Listener {
         playbackSeekGate.markApplied(command.seekSequence)
         playbackAssetsJob = lifecycleScope.launch {
             supervisorScope {
-                launch {
+                if (!currentSongIsHardSubKtv) launch {
                     try {
                         val text = mediaApi.fetchLyric(songId)
                         val lines = withContext(Dispatchers.Default) {
@@ -2221,9 +2234,10 @@ class MainActivity : AppCompatActivity(), KtvSocket.Listener {
         binding.txtElapsed.visibility = View.VISIBLE
         binding.txtVocalMode.visibility = View.VISIBLE
         binding.txtDuration.visibility = View.VISIBLE
-        val showLyrics = lyricLines.isNotEmpty()
+        val showLyrics = lyricLines.isNotEmpty() && !currentSongIsHardSubKtv
         binding.txtLyricPrevious.visibility = if (showLyrics) View.VISIBLE else View.GONE
-        binding.txtLyricCurrent.visibility = if (showLyrics) View.VISIBLE else View.GONE
+        binding.txtLyricBottom.visibility = if (showLyrics) View.VISIBLE else View.GONE
+        binding.txtLyricCurrent.visibility = View.GONE
         clock.removeCallbacks(progressHide)
         clock.postDelayed(progressHide, PROGRESS_HIDE_DELAY_MS)
     }
@@ -2240,8 +2254,9 @@ class MainActivity : AppCompatActivity(), KtvSocket.Listener {
         binding.txtElapsed.visibility = View.GONE
         binding.txtVocalMode.visibility = View.GONE
         binding.txtDuration.visibility = View.GONE
-        if (lyricLines.isEmpty()) {
+        if (lyricLines.isEmpty() || currentSongIsHardSubKtv) {
             binding.txtLyricPrevious.visibility = View.GONE
+            binding.txtLyricBottom.visibility = View.GONE
             binding.txtLyricCurrent.visibility = View.GONE
         }
     }
@@ -2264,12 +2279,14 @@ class MainActivity : AppCompatActivity(), KtvSocket.Listener {
         binding.txtNextSong.text = next?.song?.let { "${it.title} · ${next.orderedByNick ?: ""}" } ?: ""
         audioUi?.txtAudioNext?.text = next?.song?.let { "接下来  ${it.title} · ${it.artist}" } ?: ""
         // Lyric text is supplied independently; do not synthesize it from the song title.
-        if (lyricLines.isEmpty()) {
+        if (lyricLines.isEmpty() || currentSongIsHardSubKtv) {
             // KTV video subtitles are commonly burned into the MV. Duplicating the song title
             // in the lyric band obscures those subtitles when no external lyric file exists.
             binding.txtLyricCurrent.text = ""
             binding.txtLyricPrevious.setLine(null, 0L)
+            binding.txtLyricBottom.setLine(null, 0L)
             binding.txtLyricPrevious.visibility = View.GONE
+            binding.txtLyricBottom.visibility = View.GONE
             binding.txtLyricCurrent.visibility = View.GONE
         }
         binding.txtVocalMode.text = if (supportsVocalSwitch(snapshot.audioLayout, audioTrackCount)) {
@@ -2381,40 +2398,44 @@ class MainActivity : AppCompatActivity(), KtvSocket.Listener {
                 audioUi.txtAudioDuration.text = formatMs(duration)
             }
         }
-        if (lyricLines.isNotEmpty()) {
+        if (lyricLines.isNotEmpty() && !currentSongIsHardSubKtv) {
             if (ktvOverlayVisible) {
                 binding.txtLyricPrevious.visibility = View.VISIBLE
-                binding.txtLyricCurrent.visibility = View.VISIBLE
+                binding.txtLyricBottom.visibility = View.VISIBLE
+                binding.txtLyricCurrent.visibility = View.GONE
             }
+            val isPlayingNow = currentPlaybackState == "playing"
+            val slot = KtvDualSlotScheduler.compute(lyricLines, positionMs, isPlayingNow)
             val index = findLyricIndex(lyricLines, positionMs)
             val indexChanged = index != lastLyricIndex
             if (indexChanged) {
                 lastLyricIndex = index
                 val nextLineText = lyricLines.getOrNull(index + 1)?.text.orEmpty()
-                if (ktvOverlayVisible) {
-                    binding.txtLyricPrevious.animate().cancel()
-                    binding.txtLyricCurrent.animate().cancel()
-                    binding.txtLyricPrevious.alpha = 0.55f
-                    binding.txtLyricCurrent.alpha = 0.35f
-                    binding.txtLyricPrevious.animate().alpha(1f).setDuration(180L).start()
-                    binding.txtLyricCurrent.animate().alpha(1f).setDuration(240L).start()
-                    binding.txtLyricCurrent.text = nextLineText
-                }
                 if (audioUi != null && audioOverlayVisible) {
                     audioUi.txtAudioLyricNext.text = nextLineText
                 }
             }
-            // 常规点歌机布局：当前演唱行在上，下一行预告在下。
-            val lineEndMs = lyricLines.getOrNull(index + 1)?.startMs
-                ?: duration.takeIf { it > lyricLines[index].startMs }
-                ?: lyricLines[index].startMs + 5_000L
-            val isPlayingNow = currentPlaybackState == "playing"
+            val topLine = lyricLines.getOrNull(slot.topIndex)
+            val bottomLine = lyricLines.getOrNull(slot.bottomIndex)
+            val topEnd = if (slot.topIndex >= 0) KtvDualSlotScheduler.resolveLineEndMs(lyricLines, slot.topIndex, duration) else 0L
+            val bottomEnd = if (slot.bottomIndex >= 0) KtvDualSlotScheduler.resolveLineEndMs(lyricLines, slot.bottomIndex, duration) else 0L
             if (ktvOverlayVisible) {
-                binding.txtLyricPrevious.setLine(lyricLines[index], lineEndMs)
+                binding.txtLyricPrevious.setAlignment(com.homektv.tv.ui.KaraokeLyricView.Alignment.LEFT)
+                binding.txtLyricPrevious.setReserveCountdownBand(true)
+                binding.txtLyricPrevious.setCountdown(slot.countdownDots, slot.countdownAlignRight)
+                binding.txtLyricPrevious.setLineActive(slot.topActive)
+                binding.txtLyricPrevious.setLine(topLine, topEnd)
                 binding.txtLyricPrevious.updatePlayback(positionMs, isPlayingNow)
+
+                binding.txtLyricBottom.setAlignment(com.homektv.tv.ui.KaraokeLyricView.Alignment.RIGHT)
+                binding.txtLyricBottom.setLineActive(slot.bottomActive)
+                binding.txtLyricBottom.setLine(bottomLine, bottomEnd)
+                binding.txtLyricBottom.updatePlayback(positionMs, isPlayingNow)
             }
             if (audioUi != null && audioOverlayVisible) {
-                audioUi.txtAudioLyricCurrent.setLine(lyricLines[index], lineEndMs)
+                val activeLine = lyricLines[index]
+                val activeEnd = KtvDualSlotScheduler.resolveLineEndMs(lyricLines, index, duration)
+                audioUi.txtAudioLyricCurrent.setLine(activeLine, activeEnd)
                 audioUi.txtAudioLyricCurrent.updatePlayback(positionMs, isPlayingNow)
             }
         }

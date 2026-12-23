@@ -102,7 +102,31 @@
             <section class="library-edit">
               <div class="library-edit-head"><strong>曲库补充信息</strong><span>语种和歌词在此统一维护</span></div>
               <label><span>语种</span><span class="review-select"><select v-model="reviewEdits.language"><option v-for="language in languages" :key="language" :value="language">{{ language }}</option></select><ChevronDown :size="15" aria-hidden="true" /></span></label>
-              <label class="lyric-field"><span>歌词</span><textarea v-model="reviewEdits.lyricText" rows="5" :disabled="reviewLyricLoading" :placeholder="reviewLyricLoading ? '正在读取歌词…' : '可粘贴 LRC 或纯文本歌词'"></textarea></label>
+              <div class="lyric-tools">
+                <button type="button" class="secondary lyric-tool-btn" :disabled="lyricSearching || reviewLyricLoading" @click="fetchLyricCandidates">
+                  <Search :size="14" />{{ lyricSearching ? '正在检索逐字歌词…' : '联网查逐字歌词' }}
+                </button>
+                <label class="secondary lyric-tool-btn lyric-import-label">
+                  <span>导入 LRC / SRT</span>
+                  <input type="file" accept=".lrc,.srt,.txt,.yrc" hidden @change="importLyricFile" />
+                </label>
+                <span class="lyric-tool-hint">仅对当前单曲按需生效，绝不写入只读 NAS 源盘</span>
+              </div>
+              <div v-if="lyricCandidates.length" class="lyric-candidate-list">
+                <button
+                  v-for="(cand, idx) in lyricCandidates"
+                  :key="`${cand.provider}-${idx}`"
+                  type="button"
+                  class="lyric-candidate-item"
+                  @click="pickLyricCandidate(cand)"
+                >
+                  <span class="provider" :class="cand.provider.toLowerCase()">{{ providerText(cand.provider) }}</span>
+                  <span class="lyric-type-badge" :class="cand.lyricType">{{ cand.lyricType === 'word' ? '逐字' : '逐行' }}</span>
+                  <strong>{{ cand.title }} - {{ cand.artist }}</strong>
+                  <small>{{ cand.lineCount }} 行 · {{ cand.preview }}</small>
+                </button>
+              </div>
+              <label class="lyric-field"><span>歌词</span><textarea v-model="reviewEdits.lyricText" rows="5" :disabled="reviewLyricLoading" :placeholder="reviewLyricLoading ? '正在读取歌词…' : '可粘贴 LRC 或增强逐字 LRC 歌词'"></textarea></label>
             </section>
           </div>
           <div v-else class="review-placeholder">选择左侧候选后进行字段筛选和编辑</div>
@@ -128,6 +152,8 @@ const task=ref(null),threshold=ref(.95),starting=ref(false),taskAction=ref(false
 const taskPage=ref(0),statusFilter=ref('')
 const selectedIds=ref(new Set()),reviewing=ref(null),reviewApplyFields=ref([])
 const reviewMatches=ref([]),reviewSelected=ref(null),reviewProvider=ref(''),reviewLoading=ref(false),reviewSong=ref(null),reviewLyricLoading=ref(false)
+const lyricSearching=ref(false)
+const lyricCandidates=ref([])
 const reviewKeyword=ref('')
 const reviewManual=ref(false)
 const reviewRequestGate=createMetadataReviewRequestGate()
@@ -189,7 +215,7 @@ function setStatus(value){statusFilter.value=value;taskPage.value=0;refreshTask(
 function changeTaskPage(value){taskPage.value=value;refreshTask(true)}
 async function openReview(item){reviewKeyword.value=[item.title,item.artist].filter(Boolean).join(' ');reviewing.value={...item,standalone:false};await loadReviewData(false)}
 async function openStandaloneReview(song){reviewKeyword.value=[song.title,song.artist].filter(Boolean).join(' ');reviewing.value={songId:song.id,title:song.title,artist:song.artist,standalone:true};await loadReviewData(true)}
-function closeReview(){if(applying.value)return;reviewRequestGate.invalidate();reviewing.value=null;reviewMatches.value=[];reviewSelected.value=null;reviewManual.value=false;reviewSong.value=null;reviewProvider.value='';reviewKeyword.value='';reviewLoading.value=false;reviewLyricLoading.value=false}
+function closeReview(){if(applying.value)return;reviewRequestGate.invalidate();reviewing.value=null;reviewMatches.value=[];reviewSelected.value=null;reviewManual.value=false;reviewSong.value=null;reviewProvider.value='';reviewKeyword.value='';reviewLoading.value=false;reviewLyricLoading.value=false;lyricSearching.value=false;lyricCandidates.value=[]}
 async function searchReview(){if(reviewKeyword.value.length<2){await alertDialog('请输入至少 2 个字符的搜索关键词');return}await loadReviewData(true)}
 async function loadReviewData(refresh){
   if(!reviewing.value)return
@@ -232,6 +258,34 @@ function reviewCurrent(key){const song=reviewSong.value;return{title:song?.title
 function reviewExternal(key){const track=reviewTrack();if(!track)return '';return{title:track.title,artist:(track.artists||[]).join(' / '),album:track.album,releaseDate:track.releaseDate,aliases:(track.aliases||[]).join(', ')}[key]||''}
 function toggleReviewField(key){reviewApplyFields.value=reviewApplyFields.value.includes(key)?reviewApplyFields.value.filter(value=>value!==key):[...reviewApplyFields.value,key]}
 function ensureReviewField(key){if(!reviewApplyFields.value.includes(key))reviewApplyFields.value=[...reviewApplyFields.value,key]}
+async function fetchLyricCandidates(){
+  if(!reviewing.value)return
+  lyricSearching.value=true;lyricCandidates.value=[]
+  try{
+    const kw=String(reviewKeyword.value||[reviewing.value.title,reviewing.value.artist].filter(Boolean).join(' ')).trim()
+    const res=await api.adminLyricCandidates(reviewing.value.songId,kw)
+    lyricCandidates.value=res?.candidates||[]
+    if(!lyricCandidates.value.length)await alertDialog((res?.errors||[]).join('\n')||'未找到匹配的在线逐字/逐行歌词')
+  }catch(e){await alertDialog(e.message||'联网检索歌词失败')}
+  finally{lyricSearching.value=false}
+}
+function pickLyricCandidate(cand){
+  reviewEdits.lyricText=cand.lrcText||''
+  lyricCandidates.value=[]
+}
+async function importLyricFile(event){
+  const file=event?.target?.files?.[0]
+  if(event?.target)event.target.value=''
+  if(!file||!reviewing.value)return
+  try{
+    const text=await file.text()
+    const result=await api.adminApplySongLyric(reviewing.value.songId,{lrcText:text,title:reviewSong.value?.title||reviewing.value.title,artist:reviewSong.value?.artist||reviewing.value.artist})
+    const saved=result?.lyricUrl?await api.lyricText(reviewing.value.songId):text
+    reviewOriginal.lyricText=saved||''
+    reviewEdits.lyricText=saved||''
+    if(reviewSong.value)reviewSong.value={...reviewSong.value,lyricType:result?.lyricType||'line'}
+  }catch(e){await alertDialog(e.message||'导入歌词文件失败')}
+}
 async function applyReview(){
   const track=reviewTrack();if(!track&&!reviewManual.value)return
   const metadataFields=reviewApplyFields.value.filter(key=>reviewFields.some(field=>field.key===key))
@@ -286,4 +340,5 @@ onBeforeUnmount(clearPoll)
 @media(max-width:760px){.page-head,.launch-band{align-items:flex-start;flex-direction:column}.page-head>.secondary,.launch-actions{width:100%}.launch-actions button{flex:1}.threshold-control{width:100%;grid-template-columns:auto minmax(80px,1fr) 40px}.score-rule{width:100%}.metrics{grid-template-columns:repeat(3,1fr)}.metrics button:nth-child(3){border-right:0}.result-table table{min-width:780px}.task-section>.section-title{align-items:flex-start;flex-direction:column}.review-layout{grid-template-columns:1fr}.review-candidates{max-height:210px;border-right:0;border-bottom:1px solid #e2e8f0}.compare-head,.compare-row{grid-template-columns:32px 68px minmax(90px,1fr) minmax(110px,1fr);padding:0 12px}.review-modal{max-height:calc(100vh - 20px)}}
 .table-action{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:32px;padding:0 10px;border:1px solid #dbe3ee;border-radius:6px;background:#fff;font-size:12px;font-weight:600;white-space:nowrap;transition:border-color .15s ease,background .15s ease,color .15s ease}.table-action:disabled{cursor:not-allowed;opacity:.45}.review-action{border-color:#bfdbfe;background:#eff6ff;color:#1d4ed8}.review-action:hover:not(:disabled){border-color:#93c5fd;background:#dbeafe}.retry-action{width:32px;padding:0;background:#f8fafc;color:#64748b}.retry-action:hover:not(:disabled){border-color:#cbd5e1;background:#eef2f7;color:#334155}.review-title{min-width:0}.review-file{display:flex;align-items:center;gap:6px;max-width:660px;margin-top:9px;padding:8px 10px;border-left:3px solid #2563eb;background:#eff6ff;color:#1e3a8a;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.review-file svg{flex:none}.review-search{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid #e2e8f0;background:#fff}.review-search>svg{flex:none;color:#94a3b8}.review-search input{flex:1;min-width:0;height:36px;padding:0 10px;border:1px solid #cbd5e1;border-radius:5px;color:#172033;font-size:13px;outline:0}.review-search input:focus{border-color:#60a5fa;box-shadow:0 0 0 3px rgba(37,99,235,.1)}.review-search button{min-width:74px}.review-candidates{max-height:620px}.candidate-body{display:flex!important;align-items:center;gap:9px;margin-top:8px!important}.candidate-cover{display:grid!important;width:44px;height:44px;place-items:center;flex:none;overflow:hidden;border:1px solid #e2e8f0;border-radius:5px;background:#fff;color:#94a3b8}.candidate-cover img{width:100%;height:100%;object-fit:cover}.candidate-copy{min-width:0}.candidate-copy strong,.candidate-copy>span,.candidate-copy small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.candidate-copy strong{margin:0;color:#172033;font-size:13px}.candidate-copy>span{margin-top:4px;color:#475569;font-size:12px}.candidate-copy small{margin-top:4px;color:#94a3b8;font-size:12px}.review-editor{max-height:620px;overflow:auto}.cover-compare{display:flex;align-items:center;gap:14px;padding:14px 18px;border-bottom:1px solid #eef2f7}.cover-compare>div{display:flex;align-items:center;gap:9px}.cover-compare>svg{color:#94a3b8}.cover-compare span{color:#64748b;font-size:12px}.cover-compare figure{display:grid;width:64px;height:64px;margin:0;place-items:center;overflow:hidden;border:1px solid #dbe3ee;border-radius:6px;background:#f8fafc;color:#94a3b8}.cover-compare img{width:100%;height:100%;object-fit:cover}.library-edit{padding:14px 18px;border-top:1px solid #e2e8f0;background:#fafbfc}.library-edit-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:12px}.library-edit-head strong{font-size:13px}.library-edit-head span{color:#94a3b8;font-size:12px}.library-edit label{display:grid;grid-template-columns:90px minmax(0,1fr);align-items:center;gap:10px;margin-top:10px;color:#475569;font-size:13px}.review-select{position:relative;display:block}.review-select select,.library-edit textarea{width:100%;border:1px solid #cbd5e1;border-radius:5px;background:#fff;color:#172033;font-size:13px}.review-select select{height:36px;padding:0 32px 0 10px;-webkit-appearance:none;-moz-appearance:none;appearance:none;background-image:none;cursor:pointer}.review-select select::-ms-expand{display:none}.review-select svg{position:absolute;right:9px;top:50%;color:#64748b;pointer-events:none;transform:translateY(-50%)}.library-edit textarea{padding:8px 10px;line-height:1.55;resize:vertical}.lyric-field{align-items:start!important}.lyric-field>span:first-child{padding-top:8px}
 .result-table .row-actions{display:flex;align-items:center;gap:6px}.result-table .row-actions .table-action{margin-right:0}
+.lyric-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;padding-left:100px}.lyric-tool-btn{min-height:30px;padding:0 11px;font-size:12px}.lyric-import-label{display:inline-flex!important;grid-template-columns:none!important;margin-top:0!important;cursor:pointer}.lyric-tool-hint{color:#94a3b8;font-size:12px}.lyric-candidate-list{display:flex;flex-direction:column;gap:6px;margin-top:8px;padding-left:100px}.lyric-candidate-item{display:flex;align-items:center;gap:8px;width:100%;padding:8px 10px;border:1px solid #dbe3ee;border-radius:6px;background:#fff;text-align:left;font-size:12px;cursor:pointer}.lyric-candidate-item:hover{border-color:#60a5fa;background:#eff6ff}.lyric-candidate-item strong{flex:none;color:#172033}.lyric-candidate-item small{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#64748b}.lyric-type-badge{flex:none;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:700;background:#f1f5f9;color:#475569}.lyric-type-badge.word{background:#dbeafe;color:#1d4ed8}
 </style>

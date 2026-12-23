@@ -36,16 +36,22 @@ export function parseLrc(text) {
     const content = raw.replace(LINE_TAG, '').trim()
     if (!content) continue
     const wordMatches = [...content.matchAll(/<(?:(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?)>/g)]
-    const words = wordMatches.map((match, index) => {
-      const start = Number(match[1]) * 60000 + Number(match[2]) * 1000 + Number((match[3] || '').padEnd(3, '0') || 0)
+    const wordToMs = (match) =>
+      Number(match[1]) * 60000 + Number(match[2]) * 1000 + Number((match[3] || '').padEnd(3, '0') || 0)
+    const rawSegments = wordMatches.map((match, index) => {
+      const start = wordToMs(match)
       const from = match.index + match[0].length
       const to = index + 1 < wordMatches.length ? wordMatches[index + 1].index : content.length
       return { time: start, text: content.slice(from, to) }
-    }).filter(word => word.text)
+    })
+    const trailingEmpty = rawSegments.length > 0 && rawSegments[rawSegments.length - 1].text === ''
+    const trailingEndMs = trailingEmpty ? rawSegments[rawSegments.length - 1].time : undefined
+    const words = rawSegments.filter(word => word.text)
     const plainText = content.replace(WORD_TAG, '')
     for (const t of times) {
       const line = { time: t, text: plainText }
       if (words.length) line.words = words
+      if (trailingEndMs !== undefined && trailingEndMs > t) line.endMs = trailingEndMs
       out.push(line)
     }
   }

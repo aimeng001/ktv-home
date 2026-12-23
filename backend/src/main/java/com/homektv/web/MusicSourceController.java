@@ -4,6 +4,7 @@ import com.homektv.common.ApiException;
 import com.homektv.library.ArtistAvatarJobService;
 import com.homektv.musicsource.ArtistAvatarFallbackChain;
 import com.homektv.musicsource.AvatarFallbackProvider;
+import com.homektv.musicsource.LyricFetchService;
 import com.homektv.musicsource.MusicMetadataApplyService;
 import com.homektv.musicsource.MusicProvider;
 import com.homektv.musicsource.MusicSourceConfig;
@@ -11,6 +12,7 @@ import com.homektv.musicsource.MusicSourceConfigService;
 import com.homektv.musicsource.MusicSourceSearchService;
 import com.homektv.musicsource.ProviderRequestRateLimiter;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -34,6 +36,7 @@ public class MusicSourceController {
     private final ArtistAvatarJobService avatarJobs;
     private ProviderRequestRateLimiter rateLimiter;
     private ArtistAvatarFallbackChain fallbackChain;
+    private LyricFetchService lyricFetchService;
 
     public MusicSourceController(MusicSourceConfigService configService, MusicSourceSearchService searchService,
                                  MusicMetadataApplyService applyService, ArtistAvatarJobService avatarJobs) {
@@ -49,6 +52,11 @@ public class MusicSourceController {
     @Autowired(required = false)
     public void setFallbackChain(ArtistAvatarFallbackChain fallbackChain) {
         this.fallbackChain = fallbackChain;
+    }
+
+    @Autowired(required = false)
+    public void setLyricFetchService(LyricFetchService lyricFetchService) {
+        this.lyricFetchService = lyricFetchService;
     }
 
     @GetMapping("/music-sources/config")
@@ -136,6 +144,34 @@ public class MusicSourceController {
         return applyService.applyManual(songId, request);
     }
 
+    @GetMapping("/songs/{songId}/lyrics/candidates")
+    public LyricFetchService.LyricSearchResponse songLyricCandidates(
+            @PathVariable long songId,
+            @RequestParam(defaultValue = "") String keyword,
+            @RequestParam(required = false) List<String> providers) {
+        if (lyricFetchService == null) {
+            throw new ApiException("LYRIC_SERVICE_UNAVAILABLE", "歌词检索服务未启用");
+        }
+        return lyricFetchService.searchCandidates(songId, keyword, parseProviders(providers));
+    }
+
+    @PostMapping("/songs/{songId}/lyrics/apply")
+    public LyricFetchService.LyricApplyResult applySongLyric(@PathVariable long songId,
+                                                             @RequestBody LyricApplyRequest request) {
+        if (lyricFetchService == null) {
+            throw new ApiException("LYRIC_SERVICE_UNAVAILABLE", "歌词服务未启用");
+        }
+        return lyricFetchService.applyLyric(songId, request.lrcText(), request.title(), request.artist());
+    }
+
+    @DeleteMapping("/songs/{songId}/lyrics")
+    public LyricFetchService.LyricApplyResult clearSongLyric(@PathVariable long songId) {
+        if (lyricFetchService == null) {
+            throw new ApiException("LYRIC_SERVICE_UNAVAILABLE", "歌词服务未启用");
+        }
+        return lyricFetchService.clearLyric(songId);
+    }
+
     private static Set<MusicProvider> parseProviders(List<String> values) {
         Set<MusicProvider> result = new LinkedHashSet<>();
         if (values != null) values.forEach(value -> result.add(MusicProvider.parse(value)));
@@ -173,4 +209,5 @@ public class MusicSourceController {
     }
     public record ProviderRequest(List<String> providers) {}
     public record BatchMatchRequest(List<Long> songIds) {}
+    public record LyricApplyRequest(String lrcText, String title, String artist) {}
 }

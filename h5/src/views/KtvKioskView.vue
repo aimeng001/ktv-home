@@ -100,7 +100,7 @@
 </template>
 
 <script setup>
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import api, { makeControls } from '../api/client'
 import { usePlayerStore } from '../stores/player'
@@ -146,9 +146,21 @@ const activeModal = ref('')
 const autoFullscreen = ref((() => {
   try { return localStorage.getItem('ktv_auto_fullscreen') === 'true' } catch { return false }
 })())
-const showLyrics = ref((() => {
-  try { return localStorage.getItem('ktv_show_lyrics') !== 'false' } catch { return true }
-})())
+const songLyricOverride = ref(null)
+const currentSongIsHardSubKtv = computed(() =>
+  String(player.nowPlaying?.song?.mediaType || '').toUpperCase() === 'KTV_VIDEO'
+)
+const currentSongHasExternalLyric = computed(() => {
+  const lt = String(player.nowPlaying?.song?.lyricType || 'none').toLowerCase()
+  return lt !== '' && lt !== 'none'
+})
+// 双重硬隔离：KTV_VIDEO 老曲库默认屏蔽外挂字幕，避免与硬编码唱K字幕重影；
+// 仅 MV / AUDIO 且存在外挂歌词时默认自动显示，用户可通过控台对当前曲目临时覆盖。
+const showLyrics = computed(() => {
+  if (songLyricOverride.value !== null) return songLyricOverride.value
+  if (currentSongIsHardSubKtv.value) return false
+  return currentSongHasExternalLyric.value
+})
 const browserRef = ref(null)
 const dockRef = ref(null)
 const mediaSurfaceRef = ref(null)
@@ -293,9 +305,15 @@ function toggleAutoFullscreen() {
 }
 
 function toggleShowLyrics() {
-  showLyrics.value = !showLyrics.value
-  try { localStorage.setItem('ktv_show_lyrics', String(showLyrics.value)) } catch { /* ignore */ }
+  songLyricOverride.value = !showLyrics.value
 }
+
+watch(
+  () => player.nowPlaying?.song?.id ?? null,
+  () => {
+    songLyricOverride.value = null
+  }
+)
 
 function resetIdleFullscreenTimer() {
   clearTimeout(idleFullscreenTimer)

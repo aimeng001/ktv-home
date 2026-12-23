@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="karaoke_lyric_blue">#1769FF</color>
+    <color name="karaoke_lyric_blue">#29A9FF</color>
     <!-- 复用原型 design/prototype/style.css 深色主题变量 -->
     <color name="bg">#08090d</color>
     <!-- Shared palette sampled from KTV_ANDROID_UI_MOCKUPS_CINEMATIC/07_dashboard_focused.png. -->

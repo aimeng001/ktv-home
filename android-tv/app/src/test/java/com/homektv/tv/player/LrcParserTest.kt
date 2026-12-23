@@ -29,4 +29,13 @@ class LrcParserTest {
         assertEquals(listOf(1000L, 5000L), lines.map { it.startMs })
         assertEquals(listOf("副歌", "副歌"), lines.map { it.text })
     }
+
+    @Test
+    fun capturesTrailingEndTagAsExplicitEndMs() {
+        val line = LrcParser.parse("[00:21.350]<00:21.350>一<00:21.630>封<00:21.871>信<00:22.231>").single()
+
+        assertEquals("一封信", line.text)
+        assertEquals(22231L, line.endMs)
+        assertEquals(3, line.words.size)
+    }
 }

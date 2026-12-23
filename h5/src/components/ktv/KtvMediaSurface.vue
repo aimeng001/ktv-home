@@ -93,8 +93,8 @@
         </div>
       </div>
 
-      <!-- 1:1 电视同款双行卡拉OK歌词 -->
-      <div v-if="props.showLyrics && song" class="fs-lyrics" :class="{ 'audio-center': isAudioOnly || mirrorStreamFailed }">
+      <!-- 1:1 电视同款双行卡拉OK歌词（对自带硬字幕的 KTV_VIDEO 默认屏蔽，仅 MV/AUDIO 且有外挂歌词时自动显示） -->
+      <div v-if="shouldRenderLyrics" class="fs-lyrics" :class="{ 'audio-center': isAudioOnly || mirrorStreamFailed }">
         <div v-if="lyricError" class="lyric-empty">歌词加载失败 · <button type="button" @click.stop="retryLyric">重试</button></div>
         <KaraokeLyricSurface
           v-else
@@ -341,6 +341,11 @@ const lyricLoader = createLyricLoader({
 })
 
 const song = computed(() => player.nowPlaying?.song || null)
+const shouldRenderLyrics = computed(() => {
+  if (!props.showLyrics || !song.value) return false
+  if (lyricError.value) return true
+  return lyricLines.value.length > 0
+})
 const nextSong = computed(() => player.queue?.[0]?.song || null)
 const marqueeText = computed(() => {
   if (!song.value?.title) return ''

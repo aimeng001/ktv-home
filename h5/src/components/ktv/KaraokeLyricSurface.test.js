@@ -4,7 +4,7 @@ import { createApp, nextTick } from 'vue'
 import KaraokeLyricSurface from './KaraokeLyricSurface.vue'
 import { parseLrc } from '../../composables/lrc'
 
-describe('KaraokeLyricSurface 双行卡拉OK平滑扫字歌词', () => {
+describe('KaraokeLyricSurface 经典 KTV 奇偶双槽位卡拉OK歌词', () => {
   let app
   let root
 
@@ -18,55 +18,58 @@ describe('KaraokeLyricSurface 双行卡拉OK平滑扫字歌词', () => {
     if (root?.parentNode) root.parentNode.removeChild(root)
   })
 
-  it('空歌词时在起播阶段不展示冗余提示文案', async () => {
-    app = createApp(KaraokeLyricSurface, {
-      lyricLines: [],
-      positionMs: 0,
-      isPlaying: false
-    })
+  it('空歌词时在起播与播放阶段保持干净画面', async () => {
+    app = createApp(KaraokeLyricSurface, { lyricLines: [], positionMs: 0, isPlaying: false })
     app.mount(root)
     await nextTick()
+    expect(root.textContent.trim()).toBe('')
 
-    expect(root.querySelector('.karaoke-empty')).toBeNull()
+    app.unmount()
+    app = createApp(KaraokeLyricSurface, { lyricLines: [], positionMs: 4000, isPlaying: true })
+    app.mount(root)
+    await nextTick()
     expect(root.textContent.trim()).toBe('')
   })
 
-  it('空歌词时在播放阶段同样保持干净画面，不展示空态提示', async () => {
-    app = createApp(KaraokeLyricSurface, {
-      lyricLines: [],
-      positionMs: 4000,
-      isPlaying: true
-    })
-    app.mount(root)
-    await nextTick()
-
-    expect(root.querySelector('.karaoke-empty')).toBeNull()
-    expect(root.textContent.trim()).toBe('')
-  })
-
-  it('双行交替渲染：当前行与下一预备行同时可见', async () => {
+  it('奇偶固定双槽位：唱第 1 句时上行激活、下行预备第 2 句', async () => {
     const lines = [
       { startMs: 1000, endMs: 5000, text: '第一句歌词唱响' },
       { startMs: 5500, endMs: 9000, text: '第二句歌词预备' },
       { startMs: 9500, endMs: 14000, text: '第三句歌词等待' }
     ]
 
-    app = createApp(KaraokeLyricSurface, {
-      lyricLines: lines,
-      positionMs: 2000,
-      isPlaying: true
-    })
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 2000, isPlaying: true })
     app.mount(root)
     await nextTick()
 
-    const activeLine = root.querySelector('.lyric-line.active')
-    const nextLine = root.querySelector('.lyric-line.next')
+    const top = root.querySelector('.slot-top')
+    const bottom = root.querySelector('.slot-bottom')
+    expect(top.classList.contains('active')).toBe(true)
+    expect(top.textContent).toContain('第一句歌词唱响')
+    expect(bottom.classList.contains('next')).toBe(true)
+    expect(bottom.textContent).toContain('第二句歌词预备')
+  })
 
-    expect(activeLine).not.toBeNull()
-    expect(activeLine.textContent).toContain('第一句歌词唱响')
+  it('奇偶固定双槽位：刚切到第 2 句时下行激活且上行短暂保留第 1 句，过 500ms 后预加载第 3 句', async () => {
+    const lines = [
+      { startMs: 1000, endMs: 5000, text: '第一句' },
+      { startMs: 5500, endMs: 9500, text: '第二句' },
+      { startMs: 10000, endMs: 14000, text: '第三句' }
+    ]
 
-    expect(nextLine).not.toBeNull()
-    expect(nextLine.textContent).toContain('第二句歌词预备')
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 5700, isPlaying: true })
+    app.mount(root)
+    await nextTick()
+    expect(root.querySelector('.slot-bottom').classList.contains('active')).toBe(true)
+    expect(root.querySelector('.slot-bottom').textContent).toContain('第二句')
+    expect(root.querySelector('.slot-top').textContent).toContain('第一句')
+
+    app.unmount()
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 6200, isPlaying: true })
+    app.mount(root)
+    await nextTick()
+    expect(root.querySelector('.slot-bottom').classList.contains('active')).toBe(true)
+    expect(root.querySelector('.slot-top').textContent).toContain('第三句')
   })
 
   it('无逐字标签的传统 LRC 歌词，按起止时间线性计算扫光百分比', async () => {
@@ -75,77 +78,48 @@ describe('KaraokeLyricSurface 双行卡拉OK平滑扫字歌词', () => {
       { startMs: 5000, endMs: 9000, text: '下一句待唱' }
     ]
 
-    // 播放到 3000ms（耗时 2000ms / 总长 4000ms = 50%）
-    app = createApp(KaraokeLyricSurface, {
-      lyricLines: lines,
-      positionMs: 3000,
-      isPlaying: true
-    })
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 3000, isPlaying: true })
     app.mount(root)
     await nextTick()
 
-    const sweepEl = root.querySelector('.active .sweep-fill')
+    const sweepEl = root.querySelector('.slot-top .sweep-fill')
     expect(sweepEl).not.toBeNull()
-    const style = sweepEl.getAttribute('style') || ''
-    // 进度应为 50%
-    expect(style).toContain('50%')
+    expect(sweepEl.getAttribute('style') || '').toContain('50%')
   })
 
-  it('前奏首句开唱前 4 秒展示 4 颗倒计时圆点并随拍子点亮', async () => {
+  it('前奏首句开唱前 4 秒在左上方展示 4 颗倒计时圆点并随拍子点亮', async () => {
     const lines = [
       { startMs: 5000, endMs: 9000, text: '第一句开唱' },
       { startMs: 9500, endMs: 14000, text: '第二句' }
     ]
 
-    // 播放到 1500ms（距离 5000ms 还剩 3500ms，触发倒计时第 1 颗点）
-    app = createApp(KaraokeLyricSurface, {
-      lyricLines: lines,
-      positionMs: 1500,
-      isPlaying: true
-    })
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 1500, isPlaying: true })
     app.mount(root)
     await nextTick()
 
     const dotsContainer = root.querySelector('.karaoke-countdown')
     expect(dotsContainer).not.toBeNull()
-    const activeDots = root.querySelectorAll('.countdown-dot.active')
-    expect(activeDots.length).toBe(1)
+    expect(dotsContainer.classList.contains('align-left')).toBe(true)
+    expect(root.querySelectorAll('.countdown-dot.active').length).toBe(1)
   })
 
   it('播放中 Seek 离开倒计时区间时自动隐藏倒计时', async () => {
-    const lines = [
-      { startMs: 5000, endMs: 9000, text: '第一句开唱' }
-    ]
-
-    // 播放到 500ms（距离 5000ms 还有 4500ms，超出 4 秒窗口）
-    app = createApp(KaraokeLyricSurface, {
-      lyricLines: lines,
-      positionMs: 500,
-      isPlaying: true
-    })
+    const lines = [{ startMs: 5000, endMs: 9000, text: '第一句开唱' }]
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 500, isPlaying: true })
     app.mount(root)
     await nextTick()
-
     expect(root.querySelector('.karaoke-countdown')).toBeNull()
   })
 
-  it('兼容 parseLrc 输出的 time 字段，绝不锁死在末句且支持逐字真实扫光', async () => {
-    const parsed = parseLrc('[00:10.00]<00:10.00>晴<00:11.00>天\n[00:14.00]微风吹过\n[00:20.00]最后一句')
-    app = createApp(KaraokeLyricSurface, {
-      lyricLines: parsed,
-      positionMs: 10500,
-      isPlaying: true
-    })
+  it('兼容 parseLrc 输出的增强逐字与尾部 endMs 标签，精确逐字扫光', async () => {
+    const parsed = parseLrc('[00:10.000]<00:10.000>晴<00:11.000>天<00:12.000>\n[00:14.000]微风吹过\n[00:20.000]最后一句')
+    app = createApp(KaraokeLyricSurface, { lyricLines: parsed, positionMs: 10500, isPlaying: true })
     app.mount(root)
     await nextTick()
 
-    const activeLine = root.querySelector('.lyric-line.active')
-    const nextLine = root.querySelector('.lyric-line.next')
-    expect(activeLine.textContent).toContain('晴天')
-    expect(nextLine.textContent).toContain('微风吹过')
-
-    // 10500ms 处于第一个字（10000~11000）的 50%，占两个字总长的 25%，即右侧裁剪 75%
-    const style = root.querySelector('.active .sweep-fill').getAttribute('style') || ''
+    expect(root.querySelector('.slot-top').textContent).toContain('晴天')
+    expect(root.querySelector('.slot-bottom').textContent).toContain('微风吹过')
+    const style = root.querySelector('.slot-top .sweep-fill').getAttribute('style') || ''
     expect(style).toContain('75%')
   })
 })

@@ -243,6 +243,22 @@ describe('api client admin authentication', () => {
     expect(fetchMock.mock.calls[0][1].method).toBe('DELETE')
   })
 
+  it('lyric admin endpoints send expected query params, bodies, and methods', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(() => Promise.resolve(jsonResponse({ ok: true })))
+
+    await api.adminLyricCandidates(7)
+    await api.adminLyricCandidates(7, '一生一念')
+    await api.adminApplySongLyric(7, { lrcText: '[00:01.00]test' })
+    await api.adminClearSongLyric(7)
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/admin/songs/7/lyrics/candidates')
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/admin/songs/7/lyrics/candidates?keyword=%E4%B8%80%E7%94%9F%E4%B8%80%E5%BF%B5')
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/admin/songs/7/lyrics/apply')
+    expect(fetchMock.mock.calls[2][1].method).toBe('POST')
+    expect(fetchMock.mock.calls[3][0]).toBe('/api/admin/songs/7/lyrics')
+    expect(fetchMock.mock.calls[3][1].method).toBe('DELETE')
+  })
+
   it('adminExportWishesCsv issues GET to /api/admin/wishes/export returning a blob', async () => {
     const blob = new Blob(['csv-content'], { type: 'text/csv' })
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue({

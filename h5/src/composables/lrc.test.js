@@ -70,4 +70,12 @@ describe('parseLrc', () => {
       { time: 6303000, text: '曲' }
     ])
   })
+
+  it('captures trailing empty word timestamp as explicit endMs for accurate KTV sweep', () => {
+    const lines = parseLrc('[00:21.350]<00:21.350>一<00:21.630>封<00:21.871>信<00:22.231>')
+    expect(lines).toHaveLength(1)
+    expect(lines[0].text).toBe('一封信')
+    expect(lines[0].endMs).toBe(22231)
+    expect(lines[0].words).toHaveLength(3)
+  })
 })
