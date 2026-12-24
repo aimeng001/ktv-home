@@ -2,6 +2,7 @@ package com.homektv.library;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowCallbackHandler;
@@ -46,11 +47,11 @@ public final class IktvSongMatchBatchService {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final CatalogRevisionService catalogRevisionService;
-    private volatile IktvSongMatchWorker songMatchWorker;
+    private volatile ObjectProvider<IktvSongMatchWorker> songMatchWorkerProvider;
 
     @Autowired(required = false)
-    void setSongMatchWorker(IktvSongMatchWorker songMatchWorker) {
-        this.songMatchWorker = songMatchWorker;
+    void setSongMatchWorkerProvider(ObjectProvider<IktvSongMatchWorker> songMatchWorkerProvider) {
+        this.songMatchWorkerProvider = songMatchWorkerProvider;
     }
 
     public IktvSongMatchBatchService(JdbcTemplate jdbc,
@@ -600,7 +601,8 @@ public final class IktvSongMatchBatchService {
             }
             return new RollbackResult(batchId == null ? 0 : batchId, "RESUMED", 0, 0, 0, 0);
         });
-        IktvSongMatchWorker worker = this.songMatchWorker;
+        ObjectProvider<IktvSongMatchWorker> provider = this.songMatchWorkerProvider;
+        IktvSongMatchWorker worker = provider == null ? null : provider.getIfAvailable();
         if (result != null && "RESUMED".equals(result.state()) && worker != null) {
             worker.wake();
         }

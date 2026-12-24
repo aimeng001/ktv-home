@@ -102,6 +102,7 @@ public class PlaybackWatchdog {
         tickScheduled.set(false);
     }
 
+    @Autowired
     public PlaybackWatchdog(PlayerStateRepository playerRepo, PlaybackService playbackService,
                             WsBroadcaster broadcaster, WebPlayerCoordinator webPlayerCoordinator,
                             ActivePlayerRegistry playerRegistry, SnapshotService snapshotService,
