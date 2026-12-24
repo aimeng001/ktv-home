@@ -11,6 +11,8 @@ public class ArtistProfileAsyncConfig {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
         executor.setCorePoolSize(1);
         executor.setMaxPoolSize(1);
+        executor.setKeepAliveSeconds(30);
+        executor.setAllowCoreThreadTimeOut(true);
         executor.setQueueCapacity(2);
         executor.setDaemon(true);
         executor.setThreadNamePrefix("artist-profile-");

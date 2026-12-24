@@ -8,11 +8,20 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
 @Service
 public class ExternalTrackCachePurgeService {
     private static final Logger log = LoggerFactory.getLogger(ExternalTrackCachePurgeService.class);
     private static final int PURGE_BATCH_SIZE = 5_000;
+    private static final Duration SUGGESTED_MATCH_TTL = Duration.ofDays(14);
     private final JdbcTemplate jdbc;
+    private final AtomicBoolean dormant = new AtomicBoolean(false);
+    private final AtomicReference<Instant> nextCheckAt = new AtomicReference<>();
     private volatile PlaybackPressureMonitor playbackPressureMonitor;
 
     public ExternalTrackCachePurgeService(JdbcTemplate jdbc) {
@@ -24,7 +33,26 @@ public class ExternalTrackCachePurgeService {
         this.playbackPressureMonitor = playbackPressureMonitor;
     }
 
+    public void wake() {
+        nextCheckAt.set(null);
+        dormant.set(false);
+    }
+
     @Scheduled(fixedDelayString = "${home-ktv.metadata-cache.purge-delay-ms:3600000}")
+    void scheduledPurgeExpired() {
+        if (dormant.get()) {
+            return;
+        }
+        Instant scheduledAt = nextCheckAt.get();
+        if (scheduledAt != null && Instant.now().isBefore(scheduledAt)) {
+            return;
+        }
+        if (playbackPressureMonitor != null && playbackPressureMonitor.isPlaybackBusy()) {
+            return;
+        }
+        purgeExpired();
+    }
+
     public PurgeResult purgeExpired() {
         if (playbackPressureMonitor != null && playbackPressureMonitor.isPlaybackBusy()) {
             return new PurgeResult(0, 0);
@@ -53,7 +81,55 @@ public class ExternalTrackCachePurgeService {
                     LIMIT ?
                 )
                 """);
+        refreshNextCheckSchedule();
         return new PurgeResult(searchCacheRows, trackRows);
+    }
+
+    private void refreshNextCheckSchedule() {
+        try {
+            Instant earliest = null;
+            earliest = earlier(earliest, queryMinInstant(
+                    "SELECT MIN(expires_at) FROM music_source_search_cache"));
+            earliest = earlier(earliest, queryMinInstant("""
+                    SELECT MIN(t.expires_at)
+                    FROM music_source_tracks t
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM song_external_matches m
+                        WHERE m.provider = t.provider AND m.external_id = t.external_id
+                    )
+                    """));
+            try {
+                Instant suggestedMin = queryMinInstant(
+                        "SELECT MIN(updated_at) FROM song_external_matches WHERE status = 'SUGGESTED'");
+                if (suggestedMin != null) {
+                    earliest = earlier(earliest, suggestedMin.plus(SUGGESTED_MATCH_TTL));
+                }
+            } catch (org.springframework.jdbc.BadSqlGrammarException ex) {
+                log.debug("skipped suggested match schedule check: {}", ex.getMessage());
+            }
+            if (earliest == null) {
+                nextCheckAt.set(null);
+                dormant.set(true);
+            } else {
+                nextCheckAt.set(earliest);
+                dormant.set(false);
+            }
+        } catch (RuntimeException failure) {
+            log.debug("skipped external track cache schedule refresh: {}", failure.getMessage());
+            nextCheckAt.set(null);
+            dormant.set(false);
+        }
+    }
+
+    private Instant queryMinInstant(String sql) {
+        Timestamp ts = jdbc.queryForObject(sql, Timestamp.class);
+        return ts == null ? null : ts.toInstant();
+    }
+
+    private static Instant earlier(Instant current, Instant candidate) {
+        if (candidate == null) return current;
+        if (current == null || candidate.isBefore(current)) return candidate;
+        return current;
     }
 
     int purgeExpiredSuggestedMatches() {

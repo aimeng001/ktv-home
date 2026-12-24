@@ -2,6 +2,7 @@ package com.homektv.queue;
 
 import com.homektv.domain.PlayerState;
 import com.homektv.repo.PlayerStateRepository;
+import com.homektv.resource.PlaybackPressureMonitor;
 import com.homektv.ws.ActivePlayerRegistry;
 import com.homektv.ws.TvOfflineWatcher;
 import com.homektv.ws.WebPlayerCoordinator;
@@ -10,13 +11,17 @@ import com.homektv.ws.WsEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 播放孤儿看门狗：播放端全部离线后，把停在 playing 的队列就地暂停。
@@ -57,11 +62,55 @@ public class PlaybackWatchdog {
     private final Clock clock;
     private final Duration interval;
     private final Instant startupGraceUntil;
+    private volatile PlaybackPressureMonitor playbackPressureMonitor;
+    private TaskScheduler realtimeScheduler;
+    private final AtomicBoolean tickScheduled = new AtomicBoolean(false);
+    private volatile ScheduledFuture<?> pendingTick;
+    private volatile boolean shuttingDown = false;
 
     /** 首次命中「孤儿」的时刻；连续两拍都命中才动手。 */
     private Instant orphanSince;
 
-    @Autowired
+    @Autowired(required = false)
+    void setPlaybackPressureMonitor(PlaybackPressureMonitor playbackPressureMonitor) {
+        this.playbackPressureMonitor = playbackPressureMonitor;
+        if (playbackPressureMonitor != null) {
+            playbackPressureMonitor.addChangeListener(() -> {
+                if (playbackPressureMonitor.isPlaybackBusy()) {
+                    scheduleNextTick();
+                }
+            });
+        }
+    }
+
+    @Autowired(required = false)
+    void setRealtimeScheduler(@Qualifier("realtimeScheduler") TaskScheduler realtimeScheduler) {
+        this.realtimeScheduler = realtimeScheduler;
+        if (playbackPressureMonitor != null && playbackPressureMonitor.isPlaybackBusy()) {
+            scheduleNextTick();
+        }
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdown() {
+        shuttingDown = true;
+        ScheduledFuture<?> current = this.pendingTick;
+        this.pendingTick = null;
+        if (current != null && !current.isDone()) {
+            current.cancel(false);
+        }
+        tickScheduled.set(false);
+    }
+
+    public PlaybackWatchdog(PlayerStateRepository playerRepo, PlaybackService playbackService,
+                            WsBroadcaster broadcaster, WebPlayerCoordinator webPlayerCoordinator,
+                            ActivePlayerRegistry playerRegistry, SnapshotService snapshotService,
+                            TvOfflineWatcher tvOfflineWatcher,
+                            @Value("${app.playback.watchdog-interval-ms:10000}") long intervalMs) {
+        this(playerRepo, playbackService, broadcaster, webPlayerCoordinator, playerRegistry,
+                snapshotService, tvOfflineWatcher, Clock.systemUTC(), Duration.ofMillis(Math.max(1000L, intervalMs)));
+    }
+
     public PlaybackWatchdog(PlayerStateRepository playerRepo, PlaybackService playbackService,
                             WsBroadcaster broadcaster, WebPlayerCoordinator webPlayerCoordinator,
                             ActivePlayerRegistry playerRegistry, SnapshotService snapshotService,
@@ -87,13 +136,39 @@ public class PlaybackWatchdog {
         this.startupGraceUntil = clock.instant().plus(STARTUP_GRACE);
     }
 
-    @Scheduled(fixedDelayString = "${app.playback.watchdog-interval-ms:10000}", scheduler = "realtimeScheduler")
     public void tick() {
         evaluate(clock.instant());
+        if (shouldContinuePolling()) {
+            scheduleNextTick();
+        }
+    }
+
+    private boolean shouldContinuePolling() {
+        if (shuttingDown) return false;
+        PlaybackPressureMonitor monitor = this.playbackPressureMonitor;
+        return orphanSince != null || (monitor != null && monitor.isPlaybackBusy());
+    }
+
+    private void scheduleNextTick() {
+        TaskScheduler scheduler = this.realtimeScheduler;
+        if (shuttingDown || scheduler == null || !tickScheduled.compareAndSet(false, true)) return;
+        try {
+            pendingTick = scheduler.schedule(() -> {
+                tickScheduled.set(false);
+                tick();
+            }, Instant.now().plus(interval));
+        } catch (RuntimeException rejected) {
+            tickScheduled.set(false);
+        }
     }
 
     void evaluate(Instant now) {
         if (now.isBefore(startupGraceUntil) || !broadcaster.hasSeenClient()) {
+            orphanSince = null;
+            return;
+        }
+        PlaybackPressureMonitor monitor = this.playbackPressureMonitor;
+        if (monitor != null && !monitor.isPlaybackBusy()) {
             orphanSince = null;
             return;
         }

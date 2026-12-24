@@ -29,7 +29,7 @@ public class WebPlayerCoordinator {
             boolean expiredCleared,
             WebPlayerStatus status) {}
 
-    private static final Duration DEFAULT_LEASE = Duration.ofSeconds(45);
+    private static final Duration DEFAULT_LEASE = Duration.ofSeconds(90);
 
     private final Clock clock;
     private final Duration leaseDuration;
@@ -121,16 +121,20 @@ public class WebPlayerCoordinator {
         return Optional.ofNullable(previous);
     }
 
-    /** Authorizes upstream progress/finished/play_error reports from the active web player. */
+    /** Authorizes upstream progress/finished/play_error reports and renews the active lease. */
     public synchronized boolean authorizesUpstream(String sessionId, Long messageGeneration) {
         Instant now = clock.instant();
         if (expireIfElapsed(now)) {
             return false;
         }
-        return activeSessionId != null
+        boolean authorized = activeSessionId != null
                 && activeSessionId.equals(sessionId)
                 && messageGeneration != null
                 && generation == messageGeneration;
+        if (authorized) {
+            expiresAt = now.plus(leaseDuration);
+        }
+        return authorized;
     }
 
     /** Renews the active web player lease during application ping heartbeats. */
@@ -173,6 +177,11 @@ public class WebPlayerCoordinator {
             return Optional.ofNullable(previous);
         }
         return Optional.empty();
+    }
+
+    /** Returns the configured lease duration in milliseconds. */
+    public long leaseMs() {
+        return leaseDuration.toMillis();
     }
 
     /** Returns the current room-wide web player status. */

@@ -14,6 +14,9 @@ class IktvReferenceCatalogAsyncConfig {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
         executor.setCorePoolSize(1);
         executor.setMaxPoolSize(2);
+        executor.setKeepAliveSeconds(30);
+        executor.setAllowCoreThreadTimeOut(true);
+        executor.setDaemon(true);
         executor.setQueueCapacity(100);
         executor.setThreadNamePrefix("iktv-reference-catalog-");
         executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());

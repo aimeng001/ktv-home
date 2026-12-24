@@ -187,8 +187,8 @@ class MusicSourceSearchServiceTest {
         List<MusicSourceSearchService.SongMatch> matches = fixture.service.matches(17L, false);
 
         assertThat(matches).extracting(match -> match.track().externalId()).containsExactly("higher", "lower");
-        verify(fixture.storage).saveMatch(17L, higher, 0.99);
-        verify(fixture.storage).saveMatch(17L, lower, 0.8);
+        verify(fixture.songs, never()).findTop10ByTitleIgnoreCase(anyString());
+        verify(fixture.storage).saveMatches(eq(17L), eq(matches), eq(true));
         assertApiError(() -> fixture.service.matches(404L, false), "SONG_NOT_FOUND");
     }
 

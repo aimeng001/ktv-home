@@ -70,8 +70,13 @@ class ExternalTrackStorageTest {
     void saveSearchUpsertsTracksAndStoresNormalizedSearchCache() throws Exception {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
         ExternalTrackStorage storage = new ExternalTrackStorage(jdbc, mapper());
+        List<String> batchSqls = new ArrayList<>();
         List<String> sqls = new ArrayList<>();
         List<Object[]> bindValues = new ArrayList<>();
+        doAnswer(invocation -> {
+            batchSqls.add(invocation.getArgument(0));
+            return new int[]{1};
+        }).when(jdbc).batchUpdate(anyString(), org.mockito.ArgumentMatchers.anyList());
         doAnswer(invocation -> {
             sqls.add(invocation.getArgument(0));
             Object[] rawArguments = invocation.getRawArguments();
@@ -83,12 +88,11 @@ class ExternalTrackStorageTest {
 
         storage.saveSearch(MusicProvider.QQ, "  New   Song\t", 12, List.of(track("qq-1")), 24);
 
-        assertThat(sqls).hasSize(2);
-        assertThat(sqls.get(0)).contains("INSERT INTO music_source_tracks");
-        assertThat(sqls.get(1)).contains("INSERT INTO music_source_search_cache");
-        assertThat(bindValues.get(1)[1]).isEqualTo("QQ");
-        assertThat(bindValues.get(1)[2]).isEqualTo("new song");
-        assertThat(bindValues.get(1)[3].toString()).contains("qq-1");
+        assertThat(batchSqls).singleElement().satisfies(sql -> assertThat(sql).contains("INSERT INTO music_source_tracks"));
+        assertThat(sqls).singleElement().satisfies(sql -> assertThat(sql).contains("INSERT INTO music_source_search_cache"));
+        assertThat(bindValues.getFirst()[1]).isEqualTo("QQ");
+        assertThat(bindValues.getFirst()[2]).isEqualTo("new song");
+        assertThat(bindValues.getFirst()[3].toString()).contains("qq-1");
     }
 
     @Test
@@ -96,12 +100,15 @@ class ExternalTrackStorageTest {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
         ObjectMapper mapper = mapper();
         doThrow(new IllegalStateException("database unavailable"))
+                .when(jdbc).batchUpdate(anyString(), org.mockito.ArgumentMatchers.anyList());
+        doThrow(new IllegalStateException("database unavailable"))
                 .when(jdbc).update(anyString(), any(Object[].class));
         ExternalTrackStorage storage = new ExternalTrackStorage(jdbc, mapper);
 
         storage.saveSearch(MusicProvider.QQ, "song", 10, List.of(track("qq-1")), 24);
 
-        verify(jdbc, org.mockito.Mockito.times(2)).update(anyString(), any(Object[].class));
+        verify(jdbc, org.mockito.Mockito.times(1)).batchUpdate(anyString(), org.mockito.ArgumentMatchers.anyList());
+        verify(jdbc, org.mockito.Mockito.times(1)).update(anyString(), any(Object[].class));
     }
 
     @Test
@@ -114,6 +121,7 @@ class ExternalTrackStorageTest {
 
         storage.saveSearch(MusicProvider.QQ, "song", 10, List.of(track("qq-1")), 24);
 
+        verify(jdbc, org.mockito.Mockito.never()).batchUpdate(anyString(), org.mockito.ArgumentMatchers.anyList());
         verify(jdbc, org.mockito.Mockito.never()).update(anyString(), any(Object[].class));
     }
 
@@ -160,6 +168,36 @@ class ExternalTrackStorageTest {
         assertThatThrownBy(() -> storage.track(MusicProvider.QQ, "bad", false))
                 .isInstanceOf(IllegalStateException.class)
                 .hasCauseInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void saveMatchesBatchesTrackAndMatchUpsertsAndDeduplicates() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        ExternalTrackStorage storage = new ExternalTrackStorage(jdbc, mapper());
+        List<String> sqls = new ArrayList<>();
+        List<Integer> batchSizes = new ArrayList<>();
+        doAnswer(invocation -> {
+            sqls.add(invocation.getArgument(0));
+            List<?> rows = invocation.getArgument(1);
+            batchSizes.add(rows.size());
+            return new int[rows.size()];
+        }).when(jdbc).batchUpdate(anyString(), org.mockito.ArgumentMatchers.anyList());
+
+        storage.saveMatches(7L, List.of(
+                new MusicSourceSearchService.SongMatch(track("qq-1"), 0.91),
+                new MusicSourceSearchService.SongMatch(track("qq-1"), 0.95),
+                new MusicSourceSearchService.SongMatch(track("qq-2"), 0.88)), true);
+
+        assertThat(sqls).hasSize(2);
+        assertThat(sqls.get(0)).contains("INSERT INTO music_source_tracks");
+        assertThat(sqls.get(1)).contains("INSERT INTO song_external_matches");
+        assertThat(batchSizes).containsExactly(2, 2);
+
+        sqls.clear();
+        batchSizes.clear();
+        storage.saveMatches(7L, List.of(new MusicSourceSearchService.SongMatch(track("qq-3"), 0.81)), false);
+        assertThat(sqls).singleElement().satisfies(sql -> assertThat(sql).contains("INSERT INTO song_external_matches"));
+        assertThat(batchSizes).containsExactly(1);
     }
 
     @Test

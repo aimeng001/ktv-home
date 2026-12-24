@@ -144,6 +144,30 @@ describe('AdminLayout', () => {
     expect(router.currentRoute.value.query.redirect).toBe('/admin?tab=music')
   })
 
+  it('requests admin auth status and release metadata in parallel', async () => {
+    let resolveAuth
+    let resolveRelease
+    apiMock.adminAuthStatus.mockReturnValueOnce(new Promise(resolve => { resolveAuth = resolve }))
+    apiMock.releaseInfo.mockReturnValueOnce(new Promise(resolve => { resolveRelease = resolve }))
+
+    root = document.createElement('div')
+    document.body.appendChild(root)
+    app = createApp({
+      render: () => h(AdminLayout, { active: 'ktv' }, { default: () => h('div', { class: 'page-slot' }, '管理页面') })
+    })
+    app.use(pinia)
+    app.use(router)
+    app.mount(root)
+    await flushUi()
+
+    expect(apiMock.adminAuthStatus).toHaveBeenCalledOnce()
+    expect(apiMock.releaseInfo).toHaveBeenCalledOnce()
+
+    resolveAuth({ authenticated: true })
+    resolveRelease(releaseInfo())
+    await flushUi()
+  })
+
   it('does not redirect when status lookup fails, but still attempts release metadata', async () => {
     apiMock.adminAuthStatus.mockRejectedValueOnce(new Error('offline'))
     await mount('artists')

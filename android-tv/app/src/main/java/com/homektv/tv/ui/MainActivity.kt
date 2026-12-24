@@ -2433,10 +2433,16 @@ class MainActivity : AppCompatActivity(), KtvSocket.Listener {
                 binding.txtLyricBottom.updatePlayback(positionMs, isPlayingNow)
             }
             if (audioUi != null && audioOverlayVisible) {
-                val activeLine = lyricLines[index]
-                val activeEnd = KtvDualSlotScheduler.resolveLineEndMs(lyricLines, index, duration)
-                audioUi.txtAudioLyricCurrent.setLine(activeLine, activeEnd)
-                audioUi.txtAudioLyricCurrent.updatePlayback(positionMs, isPlayingNow)
+                if (slot.topIndex < 0 && slot.bottomIndex < 0) {
+                    lastLyricIndex = -1
+                    audioUi.txtAudioLyricCurrent.setLine(null, 0L)
+                    audioUi.txtAudioLyricNext.text = ""
+                } else {
+                    val activeLine = lyricLines[index]
+                    val activeEnd = KtvDualSlotScheduler.resolveLineEndMs(lyricLines, index, duration)
+                    audioUi.txtAudioLyricCurrent.setLine(activeLine, activeEnd)
+                    audioUi.txtAudioLyricCurrent.updatePlayback(positionMs, isPlayingNow)
+                }
             }
         }
     }

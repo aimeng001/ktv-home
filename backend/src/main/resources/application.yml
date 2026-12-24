@@ -2,11 +2,6 @@ spring:
   threads:
     virtual:
       enabled: true
-  task:
-    scheduling:
-      pool:
-        size: 4
-      thread-name-prefix: scheduling-
   application:
     name: home-ktv-server
   datasource:
@@ -15,6 +10,9 @@ spring:
     password: ${SPRING_DATASOURCE_PASSWORD:}
     hikari:
       maximum-pool-size: ${SPRING_DATASOURCE_HIKARI_MAX_POOL_SIZE:24}
+      minimum-idle: ${SPRING_DATASOURCE_HIKARI_MIN_IDLE:2}
+      idle-timeout: ${SPRING_DATASOURCE_HIKARI_IDLE_TIMEOUT_MS:120000}
+      keepalive-time: 0
       connection-timeout: ${SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT_MS:15000}
       data-source-properties:
         reWriteBatchedInserts: true
@@ -60,7 +58,7 @@ app:
   avatar-library-path: ${KTV_AVATAR_LIBRARY_PATH:/avatar-library}
   data-path: ${KTV_DATA_PATH:./data}
   playback:
-    # 播放孤儿看门狗 tick 间隔：45s 租约 + 两拍判定 ≈ 45-65s 内暂停
+    # 播放孤儿看门狗 tick 间隔：Web 90s 租约（活跃 progress/ping 均续租）+ 两拍判定 ≈ 90-110s 内暂停
     watchdog-interval-ms: ${KTV_PLAYBACK_WATCHDOG_INTERVAL_MS:10000}
   music-provider-rate-limit:
     min-interval-ms: ${KTV_MUSIC_PROVIDER_MIN_INTERVAL_MS:1500}
@@ -135,7 +133,9 @@ app:
 
 logging:
   file:
-    name: ${KTV_LOG_FILE:${app.data-path}/logs/home-ktv.log}
+    # Default console-only to avoid double-writing with Docker's json-file log driver.
+    # Set KTV_LOG_FILE explicitly for non-container deployments that need a log file.
+    name: ${KTV_LOG_FILE:}
   logback:
     rollingpolicy:
       max-file-size: 10MB

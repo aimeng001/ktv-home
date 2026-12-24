@@ -63,7 +63,36 @@ class WebPlayerCoordinatorTest {
         clock.advance(Duration.ofSeconds(30));
         assertThat(coordinator.authorizesUpstream("h5-1", gen)).isTrue();
 
+        // 上一次合法上报已续租 45s，再过 20s 仍有效，超过完整 45s 后失效
         clock.advance(Duration.ofSeconds(20));
+        assertThat(coordinator.authorizesUpstream("h5-1", gen)).isTrue();
+
+        clock.advance(Duration.ofSeconds(45));
+        assertThat(coordinator.authorizesUpstream("h5-1", gen)).isFalse();
+    }
+
+    @Test
+    void activeUpstreamReportRenewsLeaseAndDefaultLeaseGivesBackgroundHeadroom() {
+        WebPlayerCoordinator defaultCoordinator = new WebPlayerCoordinator();
+        assertThat(defaultCoordinator.leaseMs()).isEqualTo(90_000L);
+
+        MutableClock clock = new MutableClock(Instant.parse("2026-11-18T00:00:00Z"));
+        WebPlayerCoordinator coordinator = new WebPlayerCoordinator(clock, Duration.ofSeconds(90));
+
+        WebPlayerCoordinator.ClaimOutcome active = coordinator.claim("h5-1", "pc-kiosk", false, false);
+        long gen = active.assignment().generation();
+
+        clock.advance(Duration.ofSeconds(60));
+        assertThat(coordinator.authorizesUpstream("h5-1", gen)).isTrue();
+
+        // 即使没有 ping，只要 progress 仍在 90s 内持续上报，租约就不会在 90s 时失效
+        clock.advance(Duration.ofSeconds(60));
+        assertThat(coordinator.expireActiveSession()).isEmpty();
+        assertThat(coordinator.authorizesUpstream("h5-1", gen)).isTrue();
+
+        // 真正停止上报且超过完整租约时长后仍会失效
+        clock.advance(Duration.ofSeconds(90));
+        assertThat(coordinator.expireActiveSession()).contains("h5-1");
         assertThat(coordinator.authorizesUpstream("h5-1", gen)).isFalse();
     }
 

@@ -5,8 +5,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -14,10 +17,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.sql.Array;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.Executor;
 
@@ -58,39 +63,95 @@ public final class IktvSongMatchWorker {
         this.executor = executor;
     }
 
-    private volatile int idleTicksToSkip = 0;
     private volatile int idleBackoffLevel = 0;
+    private final AtomicBoolean dormant = new AtomicBoolean(false);
+    private final AtomicBoolean nextScheduled = new AtomicBoolean(false);
+    private volatile ScheduledFuture<?> pendingRun;
+    private volatile boolean shuttingDown = false;
+    private TaskScheduler taskScheduler;
+    private long matchDelayMs = 1_000L;
+    private long initialDelayMs = 45_000L;
 
-    @Scheduled(fixedDelayString = "${app.iktv-reference.match-delay-ms:1000}",
-            initialDelayString = "${app.iktv-reference.match-initial-delay-ms:45000}")
+    @Autowired(required = false)
+    void setTaskScheduler(@Qualifier("taskScheduler") TaskScheduler taskScheduler) {
+        this.taskScheduler = taskScheduler;
+    }
+
+    @Autowired(required = false)
+    void setMatchTiming(@Value("${app.iktv-reference.match-delay-ms:1000}") long matchDelayMs,
+                        @Value("${app.iktv-reference.match-initial-delay-ms:45000}") long initialDelayMs) {
+        this.matchDelayMs = Math.max(500L, matchDelayMs);
+        this.initialDelayMs = Math.max(1_000L, initialDelayMs);
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    void startAfterReady() {
+        scheduleNext(initialDelayMs);
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdown() {
+        shuttingDown = true;
+        ScheduledFuture<?> current = this.pendingRun;
+        this.pendingRun = null;
+        if (current != null && !current.isDone()) {
+            current.cancel(false);
+        }
+        nextScheduled.set(false);
+    }
+
+    public void wake() {
+        dormant.set(false);
+        idleBackoffLevel = 0;
+        scheduleNext(matchDelayMs);
+    }
+
+    private void scheduleNext(long delayMs) {
+        TaskScheduler scheduler = this.taskScheduler;
+        if (shuttingDown || scheduler == null || dormant.get()
+                || !nextScheduled.compareAndSet(false, true)) return;
+        try {
+            pendingRun = scheduler.schedule(() -> {
+                nextScheduled.set(false);
+                processScheduledWork();
+            }, Instant.now().plusMillis(Math.max(500L, delayMs)));
+        } catch (RuntimeException rejected) {
+            nextScheduled.set(false);
+        }
+    }
+
     public void processScheduledWork() {
-        int remaining = idleTicksToSkip;
-        if (remaining > 0) {
-            idleTicksToSkip = remaining - 1;
+        if (dormant.get() || shuttingDown) {
             return;
         }
         if (!running.compareAndSet(false, true)) return;
         try {
             executor.execute(() -> {
+                long nextDelayMs = matchDelayMs;
                 try {
-                    drainWork();
+                    nextDelayMs = drainWork();
                 } catch (Exception exception) {
                     log.error("IKTV Home-song matching cycle failed; queued work remains durable", exception);
+                    nextDelayMs = 15_000L;
                 } finally {
                     running.set(false);
+                    if (nextDelayMs > 0 && !dormant.get()) {
+                        scheduleNext(nextDelayMs);
+                    }
                 }
             });
         } catch (RuntimeException rejected) {
             running.set(false);
             log.warn("IKTV Home-song matching was not scheduled: {}", rejected.getClass().getSimpleName());
+            scheduleNext(15_000L);
         }
     }
 
-    private void drainWork() {
+    private long drainWork() {
         ensureWorkBatches();
         boolean busy = playbackPressureMonitor != null && playbackPressureMonitor.isPlaybackBusy();
         if (busy && Math.floorMod(busyTicks.getAndIncrement(), 4) != 0) {
-            return;
+            return matchDelayMs;
         }
         int itemLimit = busy ? 2 : MAX_ITEMS_PER_TICK;
         int claimSize = busy ? 2 : CLAIM_SIZE;
@@ -106,14 +167,19 @@ public final class IktvSongMatchWorker {
         }
         completeDrainedBatches();
         if (processed > 0) {
-            idleTicksToSkip = 0;
             idleBackoffLevel = 0;
             log.info("IKTV Home-song matching processed {} queue items", processed);
+            return matchDelayMs;
         } else if (!busy) {
             int nextLevel = Math.min(2, idleBackoffLevel + 1);
             idleBackoffLevel = nextLevel;
-            idleTicksToSkip = nextLevel == 1 ? 14 : 59; // 15s then 60s between idle checks
+            if (nextLevel >= 2) {
+                dormant.set(true);
+                return 0L;
+            }
+            return 15_000L; // 15s grace check before going dormant
         }
+        return matchDelayMs;
     }
 
     private void ensureWorkBatches() {

@@ -234,6 +234,29 @@ class LocalAvatarResolverTest {
     }
 
     @Test
+    void collectCandidateDirectoriesSkipsSourceLibraryWhenAutoScanExcludesIt(@TempDir Path tempDir)
+            throws Exception {
+        Path avatarLibrary = Files.createDirectory(tempDir.resolve("avatar-library"));
+        Path dataDirectory = Files.createDirectory(tempDir.resolve("data"));
+        Path sourceDirectory = Files.createDirectory(tempDir.resolve("source"));
+        Files.createDirectory(sourceDirectory.resolve("avatars"));
+        Files.createDirectory(sourceDirectory.resolve("歌手写真"));
+
+        AppProperties props = new AppProperties();
+        props.setLibraryMode(com.homektv.common.LibraryMode.EXTERNAL_READ_ONLY);
+        props.setAvatarLibraryPath(avatarLibrary.toString());
+        props.setDataPath(dataDirectory.toString());
+        props.setSourceLibraryPath(sourceDirectory.toString());
+
+        LocalAvatarResolver resolver = new LocalAvatarResolver(props, null, null);
+
+        assertThat(resolver.collectCandidateDirectories(false))
+                .containsExactly(avatarLibrary);
+        assertThat(resolver.collectCandidateDirectories(true))
+                .contains(avatarLibrary, dataDirectory);
+    }
+
+    @Test
     void collectCandidateDirectoriesIgnoresBlankAndMissingPaths(@TempDir Path tempDir) {
         AppProperties props = new AppProperties();
         props.setAvatarLibraryPath("  ");
@@ -363,7 +386,7 @@ class LocalAvatarResolverTest {
         LocalAvatarResolver resolver = new LocalAvatarResolver(props, mock(AssetWriter.class), profileService);
         var executor = Executors.newSingleThreadExecutor();
         try {
-            var firstScan = executor.submit(resolver::resolveAllCandidates);
+            var firstScan = executor.submit(() -> resolver.resolveAllCandidates());
             assertThat(scanEntered.await(5, TimeUnit.SECONDS)).isTrue();
 
             assertThat(resolver.resolveAllCandidates()).isZero();

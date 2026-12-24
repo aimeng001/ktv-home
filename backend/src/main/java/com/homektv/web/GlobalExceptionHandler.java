@@ -6,12 +6,16 @@ import com.homektv.diagnostics.DiagnosticsMetricsRecorder;
 import com.homektv.musicsource.ProviderHttpException;
 import com.homektv.musicsource.ProviderRateLimitedException;
 import com.homektv.musicsource.ProviderRateStateUnavailableException;
+import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -22,6 +26,8 @@ import java.util.Map;
  */
 @RestControllerAdvice
 public class GlobalExceptionHandler {
+    private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
     @Autowired(required = false)
     private DiagnosticsMetricsRecorder metricsRecorder;
 
@@ -100,5 +106,22 @@ public class GlobalExceptionHandler {
                 "code", "MUSIC_PROVIDER_HTTP_ERROR",
                 "message", e.getMessage(),
                 "status", e.statusCode()));
+    }
+
+    @ExceptionHandler(IOException.class)
+    public void handleIoException(IOException e, HttpServletResponse response) throws IOException {
+        if (response != null && response.isCommitted()) {
+            // Committed media streams (e.g. video/mp4) cannot serialize a JSON error body.
+            log.debug("Ignoring IOException after response committed: {}", e.getMessage());
+            return;
+        }
+        String contentType = response == null ? null : response.getContentType();
+        if (contentType != null && (contentType.startsWith("video/") || contentType.startsWith("audio/"))) {
+            response.setContentType(null);
+            response.setStatus(HttpStatus.BAD_GATEWAY.value());
+            log.debug("Media stream failed before response commit: {}", e.getMessage());
+            return;
+        }
+        throw e;
     }
 }

@@ -25,10 +25,15 @@ public class ReadinessController {
 
     @GetMapping("/ready")
     public ResponseEntity<Map<String, String>> ready() {
-        String instanceId = null;
+        String cached = identityService.cachedOrDefault();
+        String instanceId = (cached != null && !cached.isBlank()
+                && !ServerInstanceIdentityService.UNKNOWN_INSTANCE_ID.equals(cached))
+                ? cached : null;
         try {
-            instanceId = identityService.getOrCreate();
             jdbc.queryForObject("SELECT 1", Integer.class);
+            if (instanceId == null) {
+                instanceId = identityService.getOrCreate();
+            }
             return ResponseEntity.ok(Map.of("status", "UP", "service", "home-ktv",
                     "instanceId", instanceId));
         } catch (DataAccessException | IllegalStateException failure) {

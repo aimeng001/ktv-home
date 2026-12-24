@@ -722,6 +722,7 @@ class KtvWebSocketHandlerTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> rolePayload = (Map<String, Object>) roleDemote.payload();
         assertThat(rolePayload.get("role")).isEqualTo("STANDBY");
+        assertThat(rolePayload.get("reason")).isEqualTo("LEASE_EXPIRED");
         verify(broadcaster).broadcastObservers(
                 org.mockito.ArgumentMatchers.argThat(event -> WsEvent.WEB_PLAYER_STATE.equals(event.type())));
     }
@@ -804,8 +805,74 @@ class KtvWebSocketHandlerTest {
         verify(broadcaster, org.mockito.Mockito.atLeast(2)).sendTo(eq("h5-timeout"), directEvents.capture());
         assertThat(directEvents.getAllValues()).extracting(WsEvent::type)
                 .containsExactly(WsEvent.PLAYER_ROLE, WsEvent.WEB_PLAYER_STATE);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> expiredRolePayload = (Map<String, Object>) directEvents.getAllValues().get(0).payload();
+        assertThat(expiredRolePayload.get("reason")).isEqualTo("LEASE_EXPIRED");
         verify(broadcaster).broadcastObservers(
                 org.mockito.ArgumentMatchers.argThat(e -> WsEvent.WEB_PLAYER_STATE.equals(e.type())));
+    }
+
+    @Test
+    void activeWebPlayerProgressRenewsLeaseSoSweepDoesNotEvictDuringPlayback() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-10-23T00:00:00Z"), ZoneId.of("UTC"));
+        WebPlayerCoordinator shortCoordinator = new WebPlayerCoordinator(clock, Duration.ofSeconds(2));
+        KtvWebSocketHandler shortHandler = new KtvWebSocketHandler(
+                broadcaster, snapshotService, playbackService, offlineWatcher,
+                playerRegistry, shortCoordinator, new ObjectMapper());
+        WebSocketSession h5 = mock(WebSocketSession.class);
+        when(h5.getId()).thenReturn("h5-playing");
+        when(h5.getAttributes()).thenReturn(Map.of("client_type", "h5", "client_token", "pc-playing"));
+        when(broadcaster.isTvOnline()).thenReturn(false);
+        when(playbackService.updatePosition(21L, 1_500L))
+                .thenReturn(PositionUpdateResult.accepted(new com.homektv.domain.PlayerState()));
+        when(playbackService.updatePosition(21L, 3_000L))
+                .thenReturn(PositionUpdateResult.accepted(new com.homektv.domain.PlayerState()));
+
+        shortHandler.afterConnectionEstablished(h5);
+        shortHandler.handleTextMessage(h5, new TextMessage("{\"type\":\"web_player_claim\",\"payload\":{\"force\":false}}"));
+        clearInvocations(broadcaster);
+
+        clock.advance(Duration.ofMillis(1_500));
+        shortHandler.handleTextMessage(h5, new TextMessage(
+                "{\"type\":\"progress\",\"payload\":{\"queue_id\":21,\"position_ms\":1500,\"generation\":1}}"));
+        clock.advance(Duration.ofMillis(1_500));
+        shortHandler.handleTextMessage(h5, new TextMessage(
+                "{\"type\":\"progress\",\"payload\":{\"queue_id\":21,\"position_ms\":3000,\"generation\":1}}"));
+        shortHandler.sweepExpiredTvLeases();
+
+        assertThat(shortCoordinator.status(false).active()).isTrue();
+        verify(broadcaster, never()).sendTo(eq("h5-playing"), any(WsEvent.class));
+    }
+
+    @Test
+    void replacedWebPlayerPingDoesNotReportLeaseExpiredReason() throws Exception {
+        WebPlayerCoordinator coordinator = new WebPlayerCoordinator();
+        KtvWebSocketHandler liveHandler = new KtvWebSocketHandler(
+                broadcaster, snapshotService, playbackService, offlineWatcher,
+                playerRegistry, coordinator, new ObjectMapper());
+        WebSocketSession first = mock(WebSocketSession.class);
+        when(first.getId()).thenReturn("h5-first");
+        when(first.getAttributes()).thenReturn(Map.of("client_type", "h5", "client_token", "pc-1"));
+        WebSocketSession second = mock(WebSocketSession.class);
+        when(second.getId()).thenReturn("h5-second");
+        when(second.getAttributes()).thenReturn(Map.of("client_type", "h5", "client_token", "pc-2"));
+        when(broadcaster.isTvOnline()).thenReturn(false);
+
+        liveHandler.handleTextMessage(first, new TextMessage("{\"type\":\"web_player_claim\",\"payload\":{\"force\":false}}"));
+        liveHandler.handleTextMessage(second, new TextMessage("{\"type\":\"web_player_claim\",\"payload\":{\"force\":true}}"));
+        clearInvocations(broadcaster);
+
+        liveHandler.handleTextMessage(first, new TextMessage("{\"type\":\"ping\",\"payload\":{\"generation\":1}}"));
+
+        var events = org.mockito.ArgumentCaptor.forClass(WsEvent.class);
+        verify(broadcaster, org.mockito.Mockito.atLeast(3)).sendTo(eq(first), events.capture());
+        WsEvent roleEvent = events.getAllValues().stream()
+                .filter(e -> WsEvent.PLAYER_ROLE.equals(e.type()))
+                .findFirst().orElseThrow();
+        @SuppressWarnings("unchecked")
+        Map<String, Object> rolePayload = (Map<String, Object>) roleEvent.payload();
+        assertThat(rolePayload.get("role")).isEqualTo("STANDBY");
+        assertThat(rolePayload).doesNotContainKey("reason");
     }
 
     @Test

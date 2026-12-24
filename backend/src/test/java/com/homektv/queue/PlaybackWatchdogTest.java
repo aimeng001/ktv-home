@@ -239,6 +239,20 @@ class PlaybackWatchdogTest {
         assertThat(playbackService.pauseCalls).isZero();
     }
 
+    @Test
+    void skipsDatabaseLookupWhenPlaybackPressureMonitorReportsIdle() {
+        com.homektv.resource.PlaybackPressureMonitor monitor =
+                mock(com.homektv.resource.PlaybackPressureMonitor.class);
+        when(monitor.isPlaybackBusy()).thenReturn(false);
+        watchdog.setPlaybackPressureMonitor(monitor);
+        clock.advance(PlaybackWatchdog.STARTUP_GRACE.plusSeconds(1));
+        org.mockito.Mockito.clearInvocations(playerRepo);
+
+        watchdog.tick();
+
+        org.mockito.Mockito.verifyNoInteractions(playerRepo);
+    }
+
     private void playingSong() {
         state.setState("playing");
         state.setCurrentQueueId(42L);

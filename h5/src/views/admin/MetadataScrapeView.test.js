@@ -99,8 +99,9 @@ describe('MetadataScrapeView', () => {
     routeMock.query = { songIds: '42', review: '1' }
     await mount()
     await flushUi()
+    expect(apiMock.adminSong).toHaveBeenCalledOnce()
     expect(apiMock.adminSong).toHaveBeenCalledWith(42)
-    expect(apiMock.adminSongExternalMatches).toHaveBeenCalledWith(42, true, '当前歌名 当前歌手', [])
+    expect(apiMock.adminSongExternalMatches).toHaveBeenCalledWith(42, false, '当前歌名 当前歌手', [])
     expect(root.textContent).toContain('song42.mp4')
 
     root.querySelector('.manual-candidate').click()
@@ -732,6 +733,62 @@ describe('MetadataScrapeView', () => {
 
     expect(apiMock.adminApplyExternalMatch).toHaveBeenCalledWith(42, 'QQ', 'cover-only', ['title'], {})
     expect(apiMock.adminEditSong).not.toHaveBeenCalled()
+  })
+
+  it('starts standalone song lookup and latest batch fetch in parallel without blocking', async () => {
+    routeMock.query = { songIds: '42', review: '1' }
+    let resolveLatest
+    let resolveSong
+    apiMock.adminLatestMetadataScrape.mockReturnValueOnce(new Promise(resolve => { resolveLatest = resolve }))
+    apiMock.adminSong.mockReturnValueOnce(new Promise(resolve => { resolveSong = resolve }))
+
+    root = document.createElement('div')
+    document.body.appendChild(root)
+    app = createApp(MetadataScrapeView)
+    app.mount(root)
+    await nextTick()
+
+    expect(apiMock.adminLatestMetadataScrape).toHaveBeenCalledOnce()
+    expect(apiMock.adminSong).toHaveBeenCalledOnce()
+
+    resolveSong({ id: 42, title: '并行歌名', artist: '并行歌手', language: '国语', lyricType: 'none' })
+    resolveLatest({ exists: false, defaultAutoApplyThreshold: 0.9 })
+    await flushUi()
+
+    expect(root.querySelector('.review-modal')).not.toBeNull()
+    expect(apiMock.adminSong).toHaveBeenCalledOnce()
+    expect(apiMock.adminSongExternalMatches).toHaveBeenCalledWith(42, false, '并行歌名 并行歌手', [])
+    expect(apiMock.adminMusicSourceConfig).not.toHaveBeenCalled()
+  })
+
+  it('pauses polling when document is hidden and refreshes when visible again', async () => {
+    apiMock.adminLatestMetadataScrape.mockResolvedValue(taskFixture({ status: 'RUNNING' }))
+    apiMock.adminMetadataScrape.mockResolvedValue(taskFixture({ status: 'RUNNING' }))
+    let hidden = false
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden })
+    try {
+      await mount()
+      hidden = true
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushUi()
+      expect(apiMock.adminMetadataScrape).not.toHaveBeenCalled()
+
+      hidden = false
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushUi()
+      expect(apiMock.adminMetadataScrape).toHaveBeenCalledOnce()
+    } finally {
+      delete document.hidden
+    }
+  })
+
+  it('uses defaultAutoApplyThreshold from latest without calling adminMusicSourceConfig', async () => {
+    apiMock.adminLatestMetadataScrape.mockResolvedValueOnce({ exists: false, defaultAutoApplyThreshold: 0.88 })
+
+    await mount()
+
+    expect(root.querySelector('.threshold-control strong').textContent).toBe('88%')
+    expect(apiMock.adminMusicSourceConfig).not.toHaveBeenCalled()
   })
 
   it('uses the default threshold when the config value is null and renders the no-task state', async () => {

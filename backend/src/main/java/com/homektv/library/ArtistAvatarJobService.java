@@ -7,7 +7,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Enqueues idempotent, single-row-per-artist avatar work. */
@@ -34,6 +35,33 @@ public class ArtistAvatarJobService {
     private final Executor executor;
     private final AtomicBoolean unresolvedRefreshRequested = new AtomicBoolean(false);
     private final AtomicBoolean unresolvedRefreshRunning = new AtomicBoolean(false);
+    private final AtomicBoolean pendingReconcileNeeded = new AtomicBoolean(true);
+    private final AtomicBoolean unresolvedRetryScheduled = new AtomicBoolean(false);
+    private final AtomicBoolean pendingRetryScheduled = new AtomicBoolean(false);
+    private volatile ScheduledFuture<?> pendingUnresolvedRetry;
+    private volatile ScheduledFuture<?> pendingReconcileRetry;
+    private volatile boolean shuttingDown = false;
+    private TaskScheduler taskScheduler;
+
+    @Autowired(required = false)
+    void setTaskScheduler(@Qualifier("taskScheduler") TaskScheduler taskScheduler) {
+        this.taskScheduler = taskScheduler;
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdown() {
+        shuttingDown = true;
+        cancelFuture(pendingUnresolvedRetry);
+        cancelFuture(pendingReconcileRetry);
+        pendingUnresolvedRetry = null;
+        pendingReconcileRetry = null;
+        unresolvedRetryScheduled.set(false);
+        pendingRetryScheduled.set(false);
+    }
+
+    private static void cancelFuture(ScheduledFuture<?> future) {
+        if (future != null && !future.isDone()) future.cancel(false);
+    }
 
     @Autowired
     public ArtistAvatarJobService(JdbcTemplate jdbc, ArtistAvatarWorker worker,
@@ -51,11 +79,27 @@ public class ArtistAvatarJobService {
     }
 
     public void enqueuePendingProfiles() {
-        enqueueKeys(worker.pendingKeys(), false, null, false);
+        List<String> keys = worker.pendingKeys();
+        if (keys == null || keys.isEmpty()) {
+            pendingReconcileNeeded.set(false);
+            return;
+        }
+        boolean hasUsable = keys.stream().anyMatch(key -> key != null && !key.isBlank());
+        if (!hasUsable) {
+            pendingReconcileNeeded.set(false);
+            return;
+        }
+        boolean completed = enqueueKeys(keys, false, null, false);
+        if (completed && keys.size() < MAX_KEYS) {
+            pendingReconcileNeeded.set(false);
+        } else {
+            schedulePendingReconcileRetry();
+        }
     }
 
     /** Enqueues work after the caller's transaction has committed. */
     public void enqueuePendingProfilesAfterCommit() {
+        pendingReconcileNeeded.set(true);
         Runnable action = this::enqueuePendingProfiles;
         if (TransactionSynchronizationManager.isActualTransactionActive()
                 && TransactionSynchronizationManager.isSynchronizationActive()) {
@@ -77,6 +121,7 @@ public class ArtistAvatarJobService {
 
     /** Configuration writes return promptly while the retry queue is rebuilt in the background. */
     public void enqueueUnresolvedProfilesAsync() {
+        pendingReconcileNeeded.set(true);
         unresolvedRefreshRequested.set(true);
         submitUnresolvedRefreshIfPossible();
     }
@@ -95,27 +140,58 @@ public class ArtistAvatarJobService {
             });
         } catch (RejectedExecutionException failure) {
             unresolvedRefreshRunning.set(false);
-            log.debug("unresolved artist avatar refresh queued for retry: {}", failure.getMessage());
+            log.debug("unresolved artist avatar refresh queued for one-shot retry: {}", failure.getMessage());
+            scheduleUnresolvedRefreshRetry();
         }
     }
 
-    @Scheduled(fixedDelayString = "${app.artist-avatar.enqueue-retry-ms:60000}")
+    private void scheduleUnresolvedRefreshRetry() {
+        TaskScheduler scheduler = this.taskScheduler;
+        if (shuttingDown || scheduler == null || !unresolvedRetryScheduled.compareAndSet(false, true)) return;
+        try {
+            pendingUnresolvedRetry = scheduler.schedule(() -> {
+                unresolvedRetryScheduled.set(false);
+                retryRejectedUnresolvedRefresh();
+            }, Instant.now().plusSeconds(60));
+        } catch (RuntimeException rejected) {
+            unresolvedRetryScheduled.set(false);
+        }
+    }
+
+    private void schedulePendingReconcileRetry() {
+        TaskScheduler scheduler = this.taskScheduler;
+        if (shuttingDown || !pendingReconcileNeeded.get() || scheduler == null
+                || !pendingRetryScheduled.compareAndSet(false, true)) return;
+        try {
+            pendingReconcileRetry = scheduler.schedule(() -> {
+                pendingRetryScheduled.set(false);
+                retryPendingProfileEnqueue();
+            }, Instant.now().plusSeconds(60));
+        } catch (RuntimeException rejected) {
+            pendingRetryScheduled.set(false);
+        }
+    }
+
     void retryRejectedUnresolvedRefresh() {
         submitUnresolvedRefreshIfPossible();
     }
 
     /** Reconciles profiles beyond the bounded first page after a large scan. */
-    @Scheduled(fixedDelayString = "${app.artist-avatar.pending-reconcile-ms:60000}")
     void retryPendingProfileEnqueue() {
+        if (!pendingReconcileNeeded.get()) {
+            return;
+        }
         try {
             executor.execute(this::enqueuePendingProfiles);
         } catch (RejectedExecutionException failure) {
-            log.debug("pending artist avatar profile enqueue queued for retry: {}", failure.getMessage());
+            log.debug("pending artist avatar profile enqueue queued for one-shot retry: {}", failure.getMessage());
+            schedulePendingReconcileRetry();
         }
     }
 
     /** Explicit administrator retry for profiles that still have no usable avatar. */
     public Map<String, Object> resetAndEnqueueMissingProfiles() {
+        pendingReconcileNeeded.set(true);
         worker.requeueMissingCachedAvatars();
         List<String> keys = worker.unresolvedKeys();
         com.homektv.musicsource.MusicSourceConfig config = configService.getConfig();
@@ -199,9 +275,9 @@ public class ArtistAvatarJobService {
         return hasPrimary || hasFallback;
     }
 
-    private void enqueueKeys(Collection<String> keys, boolean reopenTerminal,
-                             Integer fixedPriority, boolean clearTriedProviders) {
-        if (keys == null || keys.isEmpty()) return;
+    private boolean enqueueKeys(Collection<String> keys, boolean reopenTerminal,
+                                Integer fixedPriority, boolean clearTriedProviders) {
+        if (keys == null || keys.isEmpty()) return true;
         List<String> boundedKeys = keys.stream()
                 .filter(Objects::nonNull)
                 .map(String::trim)
@@ -209,15 +285,15 @@ public class ArtistAvatarJobService {
                 .distinct()
                 .limit(MAX_KEYS)
                 .toList();
-        if (boundedKeys.isEmpty()) return;
+        if (boundedKeys.isEmpty()) return true;
         com.homektv.musicsource.MusicSourceConfig config;
         try {
             config = configService.getConfig();
         } catch (DataAccessException failure) {
             log.debug("artist avatar configuration unavailable: {}", failure.getMessage());
-            return;
+            return false;
         }
-        if (!hasUsableAvatarSources(config)) return;
+        if (!hasUsableAvatarSources(config)) return false;
 
         Map<String, Integer> priorities = fixedPriority != null
                 ? Map.of()
@@ -227,7 +303,7 @@ public class ArtistAvatarJobService {
             int priority = fixedPriority != null ? fixedPriority : priorities.getOrDefault(key, 0);
             jobs.add(new JobSeed(key, AUTO_PROVIDER, priority, 1));
         }
-        if (jobs.isEmpty()) return;
+        if (jobs.isEmpty()) return true;
         try {
             String conflictUpdate;
             if (!reopenTerminal) {
@@ -277,10 +353,12 @@ public class ArtistAvatarJobService {
                     });
             boolean inserted = changed != null && changed.length > 0;
             if (inserted) worker.trigger();
+            return true;
         } catch (DataAccessException failure) {
             // During a rolling upgrade the migration may not be present yet;
             // the song scan must remain usable and retry on the next scan.
             log.warn("artist avatar jobs unavailable: {}", failure.getMessage());
+            return false;
         }
     }
 

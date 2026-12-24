@@ -2,8 +2,6 @@ package com.homektv.library;
 
 import com.homektv.common.ApiException;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.context.event.ApplicationReadyEvent;
-import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -17,7 +15,7 @@ import java.util.Locale;
 @Service
 public class TranscodeHardwareService {
 
-    private static final long HEALTHY_DETECT_CACHE_TTL_MS = 30 * 60_000L;
+    private static final long HEALTHY_DETECT_CACHE_TTL_MS = 24 * 60 * 60_000L;
     private static final long FAILURE_DETECT_CACHE_TTL_MS = 60_000L;
     private final Path driRoot;
     private final Object detectLock = new Object();
@@ -35,11 +33,6 @@ public class TranscodeHardwareService {
         this.drmSysRoot = Path.of(drmSysPath);
         this.rkmppDevice = Path.of(rkmppDevicePath);
         this.ffmpegPath = ffmpegPath;
-    }
-
-    @EventListener(ApplicationReadyEvent.class)
-    void warmHardwareDetectionInBackground() {
-        Thread.ofVirtual().name("transcode-hw-warmup").start(this::detect);
     }
 
     public HardwareStatus detect() {

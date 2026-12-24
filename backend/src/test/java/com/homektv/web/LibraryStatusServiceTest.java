@@ -113,4 +113,41 @@ class LibraryStatusServiceTest {
         assertThat(result.probePendingFiles()).isEqualTo(500);
         org.mockito.Mockito.verifyNoInteractions(songs, files);
     }
+
+    @Test
+    void derivesReadableAndMatchFromPersistedSnapshotWithoutTouchingMissingRoot() {
+        AppProperties props = new AppProperties();
+        props.setLibraryMode(LibraryMode.EXTERNAL_READ_ONLY);
+        Path nonExistentRoot = Path.of("/non-existent-hdd-mount-should-not-be-touched");
+        props.setSourceLibraryPath(nonExistentRoot.toString());
+
+        SongRepository songs = mock(SongRepository.class);
+        SongFileRepository files = mock(SongFileRepository.class);
+        LibraryScanStateStore state = mock(LibraryScanStateStore.class);
+        LibraryCatalogStatsService stats = mock(LibraryCatalogStatsService.class);
+        when(stats.find()).thenReturn(Optional.of(new LibraryCatalogStatsService.Stats(10, 10, 10, 0, null)));
+        when(state.find()).thenReturn(Optional.of(new LibraryScanStateStore.Snapshot(
+                "active", nonExistentRoot.toAbsolutePath().normalize().toString(),
+                "ext4|dev-inode-1", "EXTERNAL_READ_ONLY", 1,
+                LibraryScanStateStore.State.COMPLETED, "COMPLETED", null, null, 7,
+                10, 10, 10, 0, null, null, null)));
+
+        LibraryStatusService service = new LibraryStatusService(props, songs, files, state, stats);
+        LibraryStatusService.PublicStatus status = service.status();
+
+        assertThat(status.rootState()).isEqualTo("READABLE");
+        assertThat(status.rootIdentityState()).isEqualTo("MATCH");
+        assertThat(status.countsKnown()).isTrue();
+        assertThat(status.scanRequestSupported()).isTrue();
+
+        service.recordRootObservation(nonExistentRoot, "NOT_READABLE", "UNKNOWN");
+        LibraryStatusService.PublicStatus observed = service.status();
+        assertThat(observed.rootState()).isEqualTo("NOT_READABLE");
+        assertThat(observed.countsKnown()).isFalse();
+        assertThat(observed.scanRequestSupported()).isFalse();
+
+        service.clearRootObservation();
+        assertThat(service.status().rootState()).isEqualTo("READABLE");
+        assertThat(service.status().rootIdentityState()).isEqualTo("MATCH");
+    }
 }

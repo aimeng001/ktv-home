@@ -43,6 +43,38 @@ public class KtvWebSocketHandler extends TextWebSocketHandler {
     private final WebPlayerCoordinator webPlayerCoordinator;
     private final RoomHostService roomHostService;
     private final ObjectMapper mapper;
+    private org.springframework.scheduling.TaskScheduler realtimeScheduler;
+    private long leaseReconcileMs = 10_000L;
+    private final java.util.concurrent.atomic.AtomicBoolean leaseSweepScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile java.util.concurrent.ScheduledFuture<?> pendingLeaseSweep;
+    private volatile boolean shuttingDown = false;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setRealtimeScheduler(
+            @org.springframework.beans.factory.annotation.Qualifier("realtimeScheduler")
+            org.springframework.scheduling.TaskScheduler realtimeScheduler) {
+        this.realtimeScheduler = realtimeScheduler;
+        scheduleLeaseSweepIfActive();
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setLeaseReconcileMs(
+            @org.springframework.beans.factory.annotation.Value("${app.playback.lease-reconcile-ms:10000}")
+            long leaseReconcileMs) {
+        this.leaseReconcileMs = Math.max(1_000L, leaseReconcileMs);
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdown() {
+        shuttingDown = true;
+        java.util.concurrent.ScheduledFuture<?> current = this.pendingLeaseSweep;
+        this.pendingLeaseSweep = null;
+        if (current != null && !current.isDone()) {
+            current.cancel(false);
+        }
+        leaseSweepScheduled.set(false);
+    }
 
     @org.springframework.beans.factory.annotation.Autowired
     public KtvWebSocketHandler(WsBroadcaster broadcaster, SnapshotService snapshotService,
@@ -101,6 +133,7 @@ public class KtvWebSocketHandler extends TextWebSocketHandler {
             ActivePlayerRegistry.Assignment assignment = playerRegistry.register(
                     session.getId(), playerHello(session));
             sendRole(session, assignment);
+            scheduleLeaseSweepIfActive();
             assignment.replacedSessionId().ifPresent(broadcaster::disconnect);
             if (assignment.role() == ActivePlayerRegistry.Role.STANDBY) {
                 if (!tvWasOnline) broadcastObserverSnapshot();
@@ -316,19 +349,29 @@ public class KtvWebSocketHandler extends TextWebSocketHandler {
     }
 
     private void sendRole(WebSocketSession session, ActivePlayerRegistry.Assignment assignment) {
+        sendRole(session, assignment, null);
+    }
+
+    private void sendRole(WebSocketSession session, ActivePlayerRegistry.Assignment assignment,
+                          String reason) {
         broadcaster.sendTo(session, WsEvent.of(WsEvent.PLAYER_ROLE,
-                assignmentPayload(assignment)));
+                assignmentPayload(assignment, reason)));
     }
 
     private void sendRole(String sessionId, ActivePlayerRegistry.Assignment assignment) {
+        sendRole(sessionId, assignment, null);
+    }
+
+    private void sendRole(String sessionId, ActivePlayerRegistry.Assignment assignment,
+                          String reason) {
         broadcaster.sendTo(sessionId, WsEvent.of(WsEvent.PLAYER_ROLE,
-                assignmentPayload(assignment)));
+                assignmentPayload(assignment, reason)));
     }
 
     private void preemptActiveWebPlayer() {
         webPlayerCoordinator.clearForTvPreemption().ifPresent(webSessionId -> {
             sendRole(webSessionId, new ActivePlayerRegistry.Assignment(
-                    ActivePlayerRegistry.Role.STANDBY, 0, 45_000L));
+                    ActivePlayerRegistry.Role.STANDBY, 0, webPlayerCoordinator.leaseMs()));
             broadcaster.broadcastObservers(WsEvent.of(
                     WsEvent.WEB_PLAYER_STATE, new WebPlayerCoordinator.WebPlayerStatus(false, null)));
         });
@@ -343,7 +386,7 @@ public class KtvWebSocketHandler extends TextWebSocketHandler {
         if (force && roomHostService != null && roomHostService.isClaimed()
                 && !roomHostService.isHost(clientToken)) {
             sendRole(session, new ActivePlayerRegistry.Assignment(
-                    ActivePlayerRegistry.Role.STANDBY, 0, 45_000L));
+                    ActivePlayerRegistry.Role.STANDBY, 0, webPlayerCoordinator.leaseMs()));
             broadcaster.sendTo(session, WsEvent.of(
                     WsEvent.WEB_PLAYER_STATE, webPlayerCoordinator.status(broadcaster.isTvOnline())));
             broadcaster.sendTo(session, WsEvent.of(
@@ -353,8 +396,12 @@ public class KtvWebSocketHandler extends TextWebSocketHandler {
         WebPlayerCoordinator.ClaimOutcome outcome = webPlayerCoordinator.claim(
                 session.getId(), clientToken, force, broadcaster.isTvOnline());
         outcome.replacedSessionId().ifPresent(oldId -> sendRole(
-                oldId, new ActivePlayerRegistry.Assignment(ActivePlayerRegistry.Role.STANDBY, 0, 45_000L)));
+                oldId, new ActivePlayerRegistry.Assignment(
+                        ActivePlayerRegistry.Role.STANDBY, 0, webPlayerCoordinator.leaseMs())));
         sendRole(session, outcome.assignment());
+        if (outcome.assignment().role() == ActivePlayerRegistry.Role.ACTIVE) {
+            scheduleLeaseSweepIfActive();
+        }
         broadcaster.sendTo(session, WsEvent.of(WsEvent.WEB_PLAYER_STATE, outcome.status()));
         if (outcome.stateChanged()) {
             broadcaster.broadcastObservers(WsEvent.of(WsEvent.WEB_PLAYER_STATE, outcome.status()));
@@ -371,7 +418,7 @@ public class KtvWebSocketHandler extends TextWebSocketHandler {
         }
         WebPlayerCoordinator.ReleaseOutcome outcome = webPlayerCoordinator.release(session.getId());
         sendRole(session, new ActivePlayerRegistry.Assignment(
-                ActivePlayerRegistry.Role.STANDBY, 0, 45_000L));
+                ActivePlayerRegistry.Role.STANDBY, 0, webPlayerCoordinator.leaseMs()));
         broadcaster.sendTo(session, WsEvent.of(WsEvent.WEB_PLAYER_STATE, outcome.status()));
         if (outcome.released()) {
             broadcaster.broadcastObservers(WsEvent.of(WsEvent.WEB_PLAYER_STATE, outcome.status()));
@@ -399,8 +446,10 @@ public class KtvWebSocketHandler extends TextWebSocketHandler {
                     return;
                 }
                 if (value > 0) {
+                    boolean leaseExpired = !tvOnline && (outcome.expiredCleared() || !outcome.status().active());
                     sendRole(session, new ActivePlayerRegistry.Assignment(
-                            ActivePlayerRegistry.Role.STANDBY, 0, 45_000L));
+                            ActivePlayerRegistry.Role.STANDBY, 0, webPlayerCoordinator.leaseMs()),
+                            leaseExpired ? "LEASE_EXPIRED" : null);
                     broadcaster.sendTo(session, WsEvent.of(WsEvent.WEB_PLAYER_STATE, outcome.status()));
                 }
                 if (outcome.expiredCleared()) {
@@ -418,11 +467,31 @@ public class KtvWebSocketHandler extends TextWebSocketHandler {
                         WsEvent.of("pong", assignmentPayload(assignment))));
     }
 
-    /** 定时清理断电/半开超时的物理 TV 租约与网页主屏租约，避免房间滞留假在线状态。 */
-    @org.springframework.scheduling.annotation.Scheduled(fixedDelayString = "${app.playback.lease-reconcile-ms:10000}")
+    /** 按需清理断电/半开超时的物理 TV 租约与网页主屏租约；无活跃端时彻底零调度。 */
     public void sweepExpiredTvLeases() {
         handleTvExpiration(playerRegistry.expireAndPromote().orElse(null));
         sweepExpiredWebPlayerLease();
+        scheduleLeaseSweepIfActive();
+    }
+
+    private void scheduleLeaseSweepIfActive() {
+        if (shuttingDown || !hasPotentialPlayerLease()) return;
+        org.springframework.scheduling.TaskScheduler scheduler = this.realtimeScheduler;
+        if (scheduler == null || !leaseSweepScheduled.compareAndSet(false, true)) return;
+        try {
+            pendingLeaseSweep = scheduler.schedule(() -> {
+                leaseSweepScheduled.set(false);
+                sweepExpiredTvLeases();
+            }, java.time.Instant.now().plusMillis(leaseReconcileMs));
+        } catch (RuntimeException rejected) {
+            leaseSweepScheduled.set(false);
+        }
+    }
+
+    private boolean hasPotentialPlayerLease() {
+        return broadcaster.isTvOnline()
+                || playerRegistry.activeSessionId().isPresent()
+                || webPlayerCoordinator.status(false).active();
     }
 
     private void sweepExpiredWebPlayerLease() {
@@ -431,7 +500,8 @@ public class KtvWebSocketHandler extends TextWebSocketHandler {
         }
         webPlayerCoordinator.expireActiveSession().ifPresent(expiredSessionId -> {
             sendRole(expiredSessionId, new ActivePlayerRegistry.Assignment(
-                    ActivePlayerRegistry.Role.STANDBY, 0, 45_000L));
+                    ActivePlayerRegistry.Role.STANDBY, 0, webPlayerCoordinator.leaseMs()),
+                    "LEASE_EXPIRED");
             WebPlayerCoordinator.WebPlayerStatus status = webPlayerCoordinator.status(false);
             broadcaster.sendTo(expiredSessionId, WsEvent.of(WsEvent.WEB_PLAYER_STATE, status));
             broadcaster.broadcastObservers(WsEvent.of(WsEvent.WEB_PLAYER_STATE, status));
@@ -467,6 +537,19 @@ public class KtvWebSocketHandler extends TextWebSocketHandler {
                 "role", assignment.role().name(),
                 "generation", assignment.generation(),
                 "lease_ms", assignment.leaseMs());
+    }
+
+    private java.util.Map<String, Object> assignmentPayload(
+            ActivePlayerRegistry.Assignment assignment, String reason) {
+        if (reason == null || reason.isBlank()) {
+            return assignmentPayload(assignment);
+        }
+        java.util.Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("role", assignment.role().name());
+        payload.put("generation", assignment.generation());
+        payload.put("lease_ms", assignment.leaseMs());
+        payload.put("reason", reason);
+        return payload;
     }
 
     private String attribute(WebSocketSession session, String name, String fallback) {

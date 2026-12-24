@@ -27,6 +27,12 @@ services:
       - effective_cache_size=${KTV_PG_EFFECTIVE_CACHE_SIZE:-1536MB}
       - -c
       - random_page_cost=${KTV_PG_RANDOM_PAGE_COST:-2.0}
+      - -c
+      - max_connections=${KTV_PG_MAX_CONNECTIONS:-40}
+      - -c
+      - wal_compression=${KTV_PG_WAL_COMPRESSION:-on}
+      - -c
+      - checkpoint_timeout=${KTV_PG_CHECKPOINT_TIMEOUT:-15min}
     environment:
       POSTGRES_DB: *db-name
       POSTGRES_USER: *db-user
@@ -38,12 +44,18 @@ services:
         target: /var/lib/postgresql/data
         bind:
           create_host_path: true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
-      interval: 5s
+      # Steady-state 1h (instead of 5s = 17,280 forks/day); depends_on still waits during start_period.
+      interval: 1h
       timeout: 5s
       retries: 20
-      start_period: 10s
+      start_period: 15s
     restart: unless-stopped
     stop_grace_period: 1m
 
@@ -79,7 +91,7 @@ services:
       KTV_LIVE_TRANSCODE_THREADS: "${KTV_LIVE_TRANSCODE_THREADS:-2}"
       PUID: "${PUID:-1000}"
       PGID: "${PGID:-1000}"
-      JAVA_TOOL_OPTIONS: "${JAVA_TOOL_OPTIONS:--Xms256m -Xmx2048m -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/data -XX:+ExitOnOutOfMemoryError -XX:+UseG1GC -XX:MaxGCPauseMillis=50}"
+      JAVA_TOOL_OPTIONS: "${JAVA_TOOL_OPTIONS:--Xms256m -Xmx2048m -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/data -XX:+ExitOnOutOfMemoryError -XX:+UseG1GC -XX:MaxGCPauseMillis=50 -XX:G1PeriodicGCInterval=60000 -XX:G1PeriodicGCSystemLoadThreshold=0.5}"
       TZ: *timezone
     mem_limit: ${KTV_APP_MEMORY_LIMIT:-4g}
     ports:
@@ -115,9 +127,14 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:$${SERVER_PORT}/api/ready | grep -q '\"status\":\"UP\"'"]
-      interval: 10s
+      interval: 1h
       timeout: 5s
       retries: 20
       start_period: 30s

@@ -2,72 +2,85 @@
 
 [中文](README.md) | **English**
 
-Home KTV is a local-network karaoke system for a NAS or Linux host. The server owns the song catalog, playback queue, favorites, history, lyrics, and settings. Android TV handles big-screen playback, while the H5 web client provides both a TV remote console when a TV is connected and a standalone web KTV player when no TV is online.
+> Current baseline: `v1.0.83`. A LAN karaoke system for trusted home networks — do not expose it directly to the public internet.
 
-## Components
+| Home | MV Playback |
+| --- | --- |
+| ![Home](docs/images/main-screen.png) | ![MV Playback](docs/images/mv-playback.png) |
 
-- **Server:** Spring Boot, PostgreSQL, FFmpeg/FFprobe, HTTP APIs, and WebSocket.
-- **Web KTV and administration:** Vue 3 H5 kiosk player, remote console, and admin dashboard.
-- **Android TV:** Media3/ExoPlayer playback and kiosk client replicating IKTV commercial TV interfaces.
+One **Spring Boot + PostgreSQL + FFmpeg/FFprobe + WebSocket** server powers two clients:
+- **Web H5 (`Vue 3`):** Acts as a TV remote console when a TV is online, or as a standalone web KTV player when no TV is connected, plus the admin dashboard.
+- **Android TV (`Media3/ExoPlayer`):** Landscape-locked big-screen KTV client replicating IKTV 50.0.4 (Android 8.0 / API 26+).
 
-The system is intended for a trusted home network. Do not expose the ordinary song-ordering and remote-control endpoints directly to the public internet.
+---
 
-## Library modes
+## Key Capabilities
 
-Home KTV supports `MANAGED` and `EXTERNAL_READ_ONLY` deployments.
+- **Zero-Disk-Cache Streaming & Fast Seek:** Mainstream formats (including compatible single-track MKVs) use HTTP Range streaming; legacy formats (e.g., RM/RMVB) or decode fallbacks transcode in-memory via FFmpeg `pipe:1` into H.264/AAC fMP4 with Intel N5105 VAAPI CQP hardware encoding (automatic CPU fallback), `?start={seconds}` AV-synced seeking, and forced child-process teardown on skip/disconnect.
+- **200k-Song Search & HDD Spindown:** Top-N hot-path indexes, zero-duplicate-serialization `WsBroadcaster`, and on-demand probing (`SongProbeService`). Startup/scheduled full-tree scans default to off (`KTV_SCAN_ON_STARTUP=false`, `KTV_SCAN_SCHEDULE_MINUTES=0`) so NAS drives stay spun down.
+- **Audio Fidelity & Dual-Mode Playback:** Preserves all tracks in dual-track KTV files and enforces `-ac 2` on dual-channel files; supports seamless original/vocal switching, pitch shift, Web Audio channel separation, 16:9 PiP preview, sound effects, favorites/charts/playlists, and real-time multi-user queue sync.
+- **Dual-Line Karaoke Lyrics & Lightweight Alignment:** On-demand per-song word-by-word lyric scraping (Kugou/Netease/QQ) writes strictly to `/data/lyrics/` (never touches read-only NAS media or legacy hardcoded-subtitle libraries). Built-in **`0.86 MB` pure-NumPy `FSMN-VAD`** aligner (`ffmpeg ... pipe:1`, zero disk cache) with one-click alignment, ±0.1s/±0.5s nudge, tap sync, and `[offset:±ms]` support across all clients.
+- **Artist Avatars & Face-Centered Cropping:** Read-only `/avatar-library` backfill plus merged 5-provider scraping (`NETEASE/QQ/KUGOU/KUWO/ITUNES`), `4 GB` default cache limit with pre-flight cap guard, and OpenCV YuNet face-centered square cropping / lossless recrop.
+- **Android TV Experience:** 10-tile Bento home, 3-column 3×5 song browser, 5-mode D-pad soft keyboard, persistent 11-control dock, MediaCodec hardware decoding, QR ordering, and burn-in-safe standby rotation.
+- **Layered Images & Safe Upgrades:** Separates the stable runtime base image (`ktv-home-base`) and immutable ML/dependency layers from `app.jar`, blocks destructive Flyway SQL, and automatically reuses previously signed 32/64-bit TV APKs when `android-tv/` is unchanged.
 
-- **`EXTERNAL_READ_ONLY`:** Use [`docker-compose.nas.yml`](docker-compose.nas.yml) for an existing NAS library. The source mount is read-only. Home KTV indexes, probes, and streams existing files without copying, without moving, without renaming, and without deleting source media. It does not overwrite or transcode source files in place.
-- **`MANAGED`:** Use the managed Compose configuration when Home KTV is responsible for importing and organizing source media. Keep the source and library directories separate and configure write access only for this mode.
+---
 
-For an existing NAS library, set `KTV_SOURCE_MUSIC_DIR` to its path and start the NAS configuration:
+## Architecture & Endpoints
+
+```text
+Phone / Browser ── H5 ──┐
+                        ├─ HTTP + WebSocket ── Home KTV Server ── PostgreSQL
+Android TV (Media3) ────┘                          ├── /source-music (NAS source)
+                                                   ├── /music        (MANAGED library)
+                                                   └── /data         (data/covers/lyrics)
+```
+
+- Web KTV / Remote: `http://<host-ip>:8080/m`
+- Admin Dashboard: `http://<host-ip>:8080/m/admin`
+- Health / Readiness: `http://<host-ip>:8080/api/health` · `/api/ready`
+
+---
+
+## Quick Start
+
+Copy `.env.example` to `.env` and set `KTV_SOURCE_MUSIC_DIR`, `KTV_DB_PASSWORD`, and `KTV_ADMIN_PASSWORD`.
+
+### Library Modes
+
+- **`EXTERNAL_READ_ONLY` (existing NAS library, recommended):** Use [`docker-compose.nas.yml`](docker-compose.nas.yml). The source mount is read-only. Home KTV indexes, probes, and streams existing files without copying, without moving, without renaming, and without deleting source media, and never transcodes or cleans up files in place.
+- **`MANAGED` (import & organize):** Use [`docker-compose.prebuilt.yml`](docker-compose.prebuilt.yml). Keep `KTV_SOURCE_MUSIC_DIR` and `KTV_MUSIC_DIR` separate, and explicitly set `KTV_SOURCE_MUSIC_READ_ONLY=false` in `.env` if you want import cleanup to write to the source directory.
 
 ```bash
+# EXTERNAL_READ_ONLY
 docker compose -f docker-compose.nas.yml up -d --wait
-```
 
-For the prebuilt managed deployment:
-
-```bash
+# MANAGED (prebuilt image)
 docker compose -f docker-compose.prebuilt.yml up -d --pull always --wait
+
+# MANAGED (build from source)
+docker compose up -d --build --wait
 ```
 
-The NAS configuration keeps `/source-music` mounted read-only. Do not use the managed import or cleanup flow against an `EXTERNAL_READ_ONLY` library. The Chinese [deployment instructions](README.md#快速开始) contain the full environment-variable and firewall setup.
+Allow **`8080/tcp`** (configurable via `KTV_HTTP_PORT`) and **`18888/udp`** (fixed Android TV discovery port) through the firewall.
 
-## Main features
+### Android TV Updates
 
-- Search by song title, artist, Chinese characters, full pinyin, or pinyin initials.
-- Order, top, and remove queue entries; share queue state between clients.
-- Control playback, volume, repeat, next song, and original/vocal audio layout.
-- Use favorites, recently sung history, playlists, lyrics, and song metadata.
-- Scan and inspect a library with FFprobe; supported media includes common video and audio formats.
-- Discover the server from Android TV on the local network using UDP port `18888`.
-- Manage library metadata, playback services, transcoding tasks, and settings through the admin console.
+Release images bundle matching 32-bit (`armeabi-v7a`) and 64-bit (`arm64-v8a`) APKs served at `/api/release/tv/apk/{abi}` and advertised via `GET /api/release`.
 
-Library metadata does not make a media file playable by itself. Home KTV retains its own song IDs, availability rules, and playback APIs.
+The default release notice announces the Android TV APK update and asks users to rescan the library after upgrading. `EXTERNAL_READ_ONLY` libraries must keep the source files unchanged. For `MANAGED` libraries, follow the maintenance instructions shown in the admin UI. Keep the same signing certificate across Release upgrades (uninstall any legacy `.debug` APK once first).
 
-## Core Capabilities & Android TV
+---
 
-- **Dual-Mode Web KTV & Admin Console:** Vue 3 H5 acts as a TV remote console (`TV_CONSOLE`) when an Android TV is online, or as a standalone Web KTV player (`WEB_HOST`) with Range streaming, `pipe:1` live fMP4 transcode fallback, Web Audio channel routing/pitch shifting, 16:9 PiP preview, and fullscreen lyrics.
-- **Zero-Disk-Cache Streaming & Fast Search:** Mainstream formats stream via HTTP Range; legacy containers (e.g., RM/RMVB) or decoder fallbacks transcode in-memory via FFmpeg `pipe:1` without disk caching. Supports on-demand FFprobe probing (`SongProbeService`), single-letter B-Tree prefix index fast paths, and read-only external artist avatars (`/avatar-library`).
-- **Android TV KTV UI (IKTV 50.0.4 Parity):** Landscape-locked TV client featuring a 10-tile Bento home dashboard, three-column 3×5 song browser, 5-mode D-pad soft keyboard, 11-control bottom dock with 16:9 PiP preview, and hardware-accelerated Media3 playback.
+## Media, Config & Notes
 
-## Android TV updates
+- **Naming & Lyrics:** Prefer `Artist-Title-Language-Category.mkv`; dual-track convention is track 1 original / track 2 instrumental (`zho`). Sidecar `.lrc` and enhanced word-by-word LRC are served with `Cache-Control: no-cache`; on-demand admin lyric edits persist only under `/data/lyrics/`.
+- **Core Env Vars:** `KTV_SOURCE_MUSIC_DIR`, `KTV_MUSIC_DIR`, `KTV_HTTP_PORT` (`8080`), `KTV_LIBRARY_MODE`, `KTV_SCAN_ON_STARTUP` (`false`), `KTV_SCAN_SCHEDULE_MINUTES` (`0`), `KTV_ARTIST_COVER_CACHE_MAX_MB` (`4096`), `KTV_LIVE_TRANSCODE_HWACCEL` (`true`), `KTV_ADMIN_PASSWORD`, `KTV_DB_PASSWORD`, `KTV_RELEASE_IMAGE`. See [`.env.example`](.env.example) for all options.
+- **Hardware Transcoding & AI:** Intel `iHD` VAAPI H.264/HEVC is verified (AMD/Rockchip Compose overlays are unverified passthrough templates). Optional OpenAI-compatible AI (`KTV_AI_*`) is disabled by default; API keys are encrypted with AES-256-GCM (`/data/secrets/config.key`).
+- **Known Limits:** Trusted LAN only; vocal-removal scripts leave residual vocals; Bluetooth mic latency depends on TV box firmware.
 
-Release images may include 32-bit (`armeabi-v7a`) and 64-bit (`arm64-v8a`) TV APKs. The server exposes release metadata through `GET /api/release`; a TV client checks for a newer version after connecting and lets the user download and install the matching package.
+---
 
-The default release notice announces the Android TV APK update and asks users to rescan the library after upgrading. `EXTERNAL_READ_ONLY` libraries must keep the source files unchanged. For `MANAGED` libraries, follow the applicable maintenance instructions shown in the admin UI.
+## License
 
-Release APKs must keep the same signing certificate across upgrades. A debug APK has a different package/signature and cannot be upgraded directly to the release APK.
-
-## Local development
-
-- Backend: Java 21 and PostgreSQL.
-- Android TV: JDK 17 and Android SDK.
-- H5: Node.js and npm.
-
-Please see the Chinese [README](README.md) for full deployment, architecture, and local validation instructions.
-
-## Documentation
-
-- [Chinese project README and full deployment guide](README.md)
-
+[MIT License](LICENSE). Home KTV does not include or distribute copyrighted media. See [README.md](README.md) for the full Chinese reference.

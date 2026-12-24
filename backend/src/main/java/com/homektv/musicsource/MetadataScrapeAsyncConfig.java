@@ -11,6 +11,9 @@ public class MetadataScrapeAsyncConfig {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
         executor.setCorePoolSize(1);
         executor.setMaxPoolSize(1);
+        executor.setKeepAliveSeconds(30);
+        executor.setAllowCoreThreadTimeOut(true);
+        executor.setDaemon(true);
         executor.setQueueCapacity(20);
         executor.setThreadNamePrefix("metadata-scrape-");
         executor.initialize();

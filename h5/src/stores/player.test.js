@@ -637,4 +637,43 @@ describe('usePlayerStore', () => {
       { kind: 'play_error', queueId: 77, fileId: 11, message: 'codec error' },
     ])
   })
+
+  it('auto-reclaims non-forcibly on LEASE_EXPIRED standby while staying unmuted and keeping pending reports', () => {
+    vi.stubGlobal('WebSocket', SocketStub)
+    const p = usePlayerStore()
+    p.connect()
+    const socket = p.socket
+    socket.onStatus(true)
+    socket.send = vi.fn(() => true)
+    socket.clearPendingReports = vi.fn()
+    p.tvOnline = false
+    p.modeOverride = 'host'
+    p.webPlayerActive = true
+    p.handleEvent('player_role', { role: 'ACTIVE', generation: 2 })
+    socket.send.mockClear()
+
+    p.handleEvent('player_role', { role: 'STANDBY', generation: 0, lease_ms: 90000, reason: 'LEASE_EXPIRED' })
+
+    expect(p.wasWebHostBeforeDisconnect).toBe(true)
+    expect(p.isSilentConsole).toBe(false)
+    expect(p.modeOverride).toBe('host')
+    expect(socket.clearPendingReports).not.toHaveBeenCalled()
+    expect(socket.send).toHaveBeenCalledWith({
+      type: 'web_player_claim',
+      payload: { force: false },
+    })
+
+    // 非租约失效的 STANDBY（如被其他端接管）不自动抢回，并清理临时态
+    socket.send.mockClear()
+    p.handleEvent('player_role', { role: 'STANDBY', generation: 0, lease_ms: 90000 })
+    expect(p.wasWebHostBeforeDisconnect).toBe(false)
+    expect(p.modeOverride).toBe('auto')
+    expect(socket.clearPendingReports).toHaveBeenCalledTimes(1)
+    expect(socket.send).not.toHaveBeenCalled()
+
+    // 手动控制台模式或 TV 在线时不自动抢回
+    p.modeOverride = 'console'
+    p.handleEvent('player_role', { role: 'STANDBY', generation: 0, lease_ms: 90000, reason: 'LEASE_EXPIRED' })
+    expect(socket.send).not.toHaveBeenCalled()
+  })
 })

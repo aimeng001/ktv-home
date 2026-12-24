@@ -33,7 +33,7 @@
           <SectionHead title="基础配置" description="扫描路径和局域网访问相关选项"><SlidersHorizontal :size="19" /></SectionHead>
           <div class="setting-group">
             <div class="group-head"><strong>曲库路径</strong><span>管理源文件监听和正式曲库目录</span></div>
-            <SettingRow id="library_watch_enabled" label="源目录自动扫描" hint="关闭后只在仪表盘手动扫描"><Toggle v-model="form.library_watch_enabled" /></SettingRow>
+            <SettingRow id="library_watch_enabled" label="源目录自动扫描" hint="关闭后只在仪表盘手动扫描；开启后会监听源目录变更，可能阻止机械硬盘休眠"><Toggle v-model="form.library_watch_enabled" /></SettingRow>
             <SettingRow id="library_filename_metadata_preferred" label="规范文件名元数据优先" hint="四段式规范文件名（歌手-歌名-语种-曲风）元数据优先于音频标签"><Toggle v-model="form.library_filename_metadata_preferred" /></SettingRow>
             <SettingRow label="扫描源目录"><span class="readonly path-value">/source-music</span></SettingRow>
             <SettingRow label="KTV 曲库目录"><span class="readonly path-value">/music</span></SettingRow>

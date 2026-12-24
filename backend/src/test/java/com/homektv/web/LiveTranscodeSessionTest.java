@@ -445,6 +445,61 @@ class LiveTranscodeSessionTest {
         assertThat(budget.activeLiveTranscodeCount()).isZero();
     }
 
+    @Test
+    @ResourceLock(Resources.GLOBAL)
+    @ResourceLock("logback:com.homektv.web.LiveTranscodeSession")
+    void closeRequestedBeforeExit137DoesNotLogErrorOrTriggerFallbackOrThrow() throws Exception {
+        ResourceBudget budget = budget(1);
+        AtomicInteger launches = new AtomicInteger();
+        LiveTranscodeSession[] holder = new LiveTranscodeSession[1];
+        FakeProcess preempted = new FakeProcess(new byte[]{1, 2, 3}, 137) {
+            @Override
+            public InputStream getInputStream() {
+                return new InputStream() {
+                    private boolean returned;
+                    @Override
+                    public int read() {
+                        if (!returned) {
+                            returned = true;
+                            holder[0].close();
+                            return 1;
+                        }
+                        return -1;
+                    }
+                };
+            }
+        };
+        LiveTranscodeSession session = LiveTranscodeSession.tryReserve(
+                budget,
+                builder -> {
+                    launches.incrementAndGet();
+                    return preempted;
+                },
+                List.of("ffmpeg-hw"),
+                List.of("ffmpeg-cpu"),
+                85241L,
+                82.996).orElseThrow();
+        holder[0] = session;
+
+        Logger logger = (Logger) LoggerFactory.getLogger(LiveTranscodeSession.class);
+        Level previousLevel = logger.getLevel();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.ERROR);
+        try {
+            session.streamTo(new ByteArrayOutputStream());
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(previousLevel);
+            appender.stop();
+        }
+
+        assertThat(launches).hasValue(1);
+        assertThat(appender.list).isEmpty();
+        assertThat(budget.activeLiveTranscodeCount()).isZero();
+    }
+
     private static ResourceBudget budget(int limit) {
         return new ResourceBudget(1, 1, limit, () -> false);
     }
@@ -462,7 +517,7 @@ class LiveTranscodeSessionTest {
         return process;
     }
 
-    private static final class FakeProcess extends Process {
+    private static class FakeProcess extends Process {
         private final InputStream stdout;
         private final int configuredExitCode;
         private final boolean ignoresForceDestroy;

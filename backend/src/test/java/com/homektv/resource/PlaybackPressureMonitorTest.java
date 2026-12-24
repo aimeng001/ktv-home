@@ -137,4 +137,50 @@ class PlaybackPressureMonitorTest {
         restarted.initialize();
         assertThat(restarted.isPlaybackBusy()).isFalse();
     }
+
+    @Test
+    void scheduledRefreshSleepsForIdleAndPlayingAndPollsOnlyDuringPauseGraceWindow() {
+        PlayerStateRepository repository = mock(PlayerStateRepository.class, CALLS_REAL_METHODS);
+        PlayerState state = mock(PlayerState.class);
+        when(repository.findById(PlayerState.SINGLETON_ID)).thenReturn(Optional.of(state));
+        AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-12-16T02:00:00Z"));
+        Clock mutableClock = new Clock() {
+            @Override public ZoneOffset getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(java.time.ZoneId zone) { return this; }
+            @Override public Instant instant() { return now.get(); }
+        };
+        PlaybackPressureMonitor monitor = new PlaybackPressureMonitor(repository, mutableClock, Duration.ofSeconds(60));
+
+        when(state.getState()).thenReturn("idle");
+        monitor.refresh();
+        org.mockito.Mockito.clearInvocations(repository);
+        monitor.scheduledRefresh();
+        org.mockito.Mockito.verifyNoInteractions(repository);
+
+        when(state.getState()).thenReturn("playing");
+        monitor.refresh();
+        org.mockito.Mockito.clearInvocations(repository);
+        monitor.scheduledRefresh();
+        org.mockito.Mockito.verifyNoInteractions(repository);
+
+        when(state.getState()).thenReturn("paused");
+        when(state.getCurrentQueueId()).thenReturn(99L);
+        when(state.getUpdatedAt()).thenReturn(OffsetDateTime.ofInstant(now.get(), ZoneOffset.UTC));
+        monitor.refresh();
+        org.mockito.Mockito.clearInvocations(repository);
+        now.set(now.get().plusSeconds(30));
+        monitor.scheduledRefresh();
+        org.mockito.Mockito.verify(repository, org.mockito.Mockito.times(1)).getSingleton();
+        assertThat(monitor.isPlaybackBusy()).isTrue();
+
+        org.mockito.Mockito.clearInvocations(repository);
+        now.set(now.get().plusSeconds(31));
+        monitor.scheduledRefresh();
+        org.mockito.Mockito.verify(repository, org.mockito.Mockito.times(1)).getSingleton();
+        assertThat(monitor.isPlaybackBusy()).isFalse();
+
+        org.mockito.Mockito.clearInvocations(repository);
+        monitor.scheduledRefresh();
+        org.mockito.Mockito.verifyNoInteractions(repository);
+    }
 }

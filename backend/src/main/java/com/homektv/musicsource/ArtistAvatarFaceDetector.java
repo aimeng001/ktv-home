@@ -95,11 +95,7 @@ public interface ArtistAvatarFaceDetector extends AutoCloseable {
         private final Path scriptPath;
         private final Path modelPath;
         private final ExecutorService readExecutor = Executors.newVirtualThreadPerTaskExecutor();
-        private final ScheduledExecutorService idleScheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
-            Thread thread = new Thread(runnable, "yunet-idle-reaper");
-            thread.setDaemon(true);
-            return thread;
-        });
+        private final ScheduledExecutorService idleScheduler = com.homektv.common.LazyExecutors.singleThreadScheduledExecutor("yunet-idle-reaper");
         private final Object ioLock = new Object();
         private final AtomicBoolean unavailableLogged = new AtomicBoolean(false);
 

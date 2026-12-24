@@ -383,4 +383,21 @@ class ArtistAvatarJobServiceTest {
                 any(ParameterizedPreparedStatementSetter.class));
         assertThat(batchCaptor.getValue()).hasSize(1);
     }
+
+    @Test
+    void retryPendingProfileEnqueueSleepsWhenEmptyAndResumesAfterCommitEnqueue() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        ArtistAvatarWorker worker = mock(ArtistAvatarWorker.class);
+        MusicSourceConfigService config = mock(MusicSourceConfigService.class);
+        when(worker.pendingKeys()).thenReturn(List.of());
+
+        ArtistAvatarJobService service = new ArtistAvatarJobService(jdbc, worker, config);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "retryPendingProfileEnqueue");
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "retryPendingProfileEnqueue");
+        verify(worker, org.mockito.Mockito.times(1)).pendingKeys();
+
+        service.enqueuePendingProfilesAfterCommit();
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "retryPendingProfileEnqueue");
+        verify(worker, org.mockito.Mockito.times(2)).pendingKeys();
+    }
 }

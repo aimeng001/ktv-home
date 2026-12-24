@@ -185,4 +185,80 @@ describe('KaraokeLyricSurface 经典 KTV 奇偶双槽位卡拉OK歌词', () => {
     expect(root.querySelectorAll('.countdown-dot.active').length).toBe(2)
     expect(root.querySelector('.slot-top .sweep-fill')).toBeNull()
   })
+
+  it('长前奏在首句开唱前 10 秒之前完全隐藏，到点后展示待唱歌词并在前 4 秒点亮倒计时', async () => {
+    const lines = [
+      { startMs: 20000, endMs: 24000, text: '第一句长前奏' },
+      { startMs: 24500, endMs: 28500, text: '第二句长前奏' }
+    ]
+
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 0, isPlaying: true })
+    app.mount(root)
+    await nextTick()
+    expect(root.querySelector('.slot-top').classList.contains('empty')).toBe(true)
+    expect(root.querySelector('.slot-bottom').classList.contains('empty')).toBe(true)
+    expect(root.querySelector('.karaoke-countdown')).toBeNull()
+
+    app.unmount()
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 9999, isPlaying: true })
+    app.mount(root)
+    await nextTick()
+    expect(root.querySelector('.slot-top').classList.contains('empty')).toBe(true)
+    expect(root.querySelector('.slot-bottom').classList.contains('empty')).toBe(true)
+
+    app.unmount()
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 10000, isPlaying: true })
+    app.mount(root)
+    await nextTick()
+    expect(root.querySelector('.slot-top').classList.contains('empty')).toBe(false)
+    expect(root.querySelector('.slot-top').textContent).toContain('第一句长前奏')
+    expect(root.querySelector('.slot-bottom').textContent).toContain('第二句长前奏')
+    expect(root.querySelector('.karaoke-countdown')).toBeNull()
+
+    app.unmount()
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 16500, isPlaying: true })
+    app.mount(root)
+    await nextTick()
+    expect(root.querySelectorAll('.countdown-dot.active').length).toBe(1)
+  })
+
+  it('句间长间奏 ≥ 12 秒时唱完保留 1.5 秒后清屏，直到下一句开唱前 10 秒按奇偶槽位重现', async () => {
+    const lines = [
+      { startMs: 1000, endMs: 5000, text: '主歌尾句' },
+      { startMs: 20000, endMs: 24000, text: '副歌首句' },
+      { startMs: 24500, endMs: 28000, text: '副歌次句' }
+    ]
+
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 6400, isPlaying: true })
+    app.mount(root)
+    await nextTick()
+    expect(root.querySelector('.slot-top').classList.contains('active')).toBe(true)
+    expect(root.querySelector('.slot-top').textContent).toContain('主歌尾句')
+
+    app.unmount()
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 6500, isPlaying: true })
+    app.mount(root)
+    await nextTick()
+    expect(root.querySelector('.slot-top').classList.contains('empty')).toBe(true)
+    expect(root.querySelector('.slot-bottom').classList.contains('empty')).toBe(true)
+    expect(root.querySelector('.karaoke-countdown')).toBeNull()
+
+    app.unmount()
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 10000, isPlaying: true })
+    app.mount(root)
+    await nextTick()
+    expect(root.querySelector('.slot-bottom').textContent).toContain('副歌首句')
+    expect(root.querySelector('.slot-bottom').classList.contains('active')).toBe(false)
+    expect(root.querySelector('.slot-top').textContent).toContain('副歌次句')
+    expect(root.querySelector('.slot-top').classList.contains('active')).toBe(false)
+
+    app.unmount()
+    app = createApp(KaraokeLyricSurface, { lyricLines: lines, positionMs: 16500, isPlaying: true })
+    app.mount(root)
+    await nextTick()
+    const dots = root.querySelector('.karaoke-countdown')
+    expect(dots).not.toBeNull()
+    expect(dots.classList.contains('align-right')).toBe(true)
+    expect(root.querySelectorAll('.countdown-dot.active').length).toBe(1)
+  })
 })

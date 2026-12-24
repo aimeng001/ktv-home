@@ -11,19 +11,11 @@ public class AiAsyncConfig {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
         executor.setCorePoolSize(4);
         executor.setMaxPoolSize(4);
+        executor.setKeepAliveSeconds(30);
+        executor.setAllowCoreThreadTimeOut(true);
+        executor.setDaemon(true);
         executor.setQueueCapacity(1000);
         executor.setThreadNamePrefix("ai-bulk-");
-        executor.initialize();
-        return executor;
-    }
-
-    @Bean(name = "aiReasoningExecutor")
-    public ThreadPoolTaskExecutor aiReasoningExecutor() {
-        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
-        executor.setCorePoolSize(2);
-        executor.setMaxPoolSize(2);
-        executor.setQueueCapacity(500);
-        executor.setThreadNamePrefix("ai-reasoning-");
         executor.initialize();
         return executor;
     }

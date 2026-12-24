@@ -165,14 +165,20 @@ export const usePlayerStore = defineStore('player', {
         case 'player_role':
           if (payload && typeof payload === 'object') {
             const role = payload.role === 'ACTIVE' && this.tvOnline !== true ? 'ACTIVE' : 'STANDBY'
-            this.wasWebHostBeforeDisconnect = false
+            const expiredAutoReclaim = role === 'STANDBY'
+              && payload.reason === 'LEASE_EXPIRED'
+              && this.tvOnline !== true
+              && this.modeOverride !== 'console'
+              && this.connected
+            this.wasWebHostBeforeDisconnect = expiredAutoReclaim
             this.webPlayerRole = role
             this.webPlayerGeneration = role === 'ACTIVE' ? (Number(payload.generation) || 0) : 0
-            if (role === 'STANDBY' && this.modeOverride === 'host') {
+            if (role === 'STANDBY' && !expiredAutoReclaim && this.modeOverride === 'host') {
               this.modeOverride = 'auto'
             }
             // 拿到新 generation 后才能重放：载荷必须用当前 generation 重建（见 replayPendingReports）
             if (role === 'ACTIVE' && this.webPlayerGeneration > 0) this.replayPendingReports()
+            else if (expiredAutoReclaim) this.claimWebPlayer(false)
             else this.socket?.clearPendingReports?.()
           }
           break

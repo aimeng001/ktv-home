@@ -48,10 +48,11 @@ public class MusicSourceSearchService {
     }
 
     public SearchResponse search(String keyword, Set<MusicProvider> requestedProviders, boolean refresh) {
-        return searchInternal(keyword, requestedProviders, refresh).response();
+        return searchInternal(keyword, requestedProviders, refresh, true).response();
     }
 
-    private SearchOutcome searchInternal(String keyword, Set<MusicProvider> requestedProviders, boolean refresh) {
+    private SearchOutcome searchInternal(String keyword, Set<MusicProvider> requestedProviders,
+                                         boolean refresh, boolean includeLocalMatches) {
         String query = ProviderJson.clean(keyword, 500);
         if (query == null || query.length() < 2) throw new ApiException("MUSIC_SOURCE_QUERY_INVALID", "请输入至少 2 个字符的关键词");
         MusicSourceConfig config = configService.getConfig();
@@ -68,7 +69,7 @@ public class MusicSourceSearchService {
             for (CompletableFuture<ProviderOutcome> future : futures) outcomes.add(future.join());
         }
         List<ProviderResult> providerResults = outcomes.stream().map(ProviderOutcome::result).toList();
-        return new SearchOutcome(new SearchResponse(query, group(providerResults), providerResults), outcomes);
+        return new SearchOutcome(new SearchResponse(query, group(providerResults, includeLocalMatches), providerResults), outcomes);
     }
 
     public ExternalTrack detail(MusicProvider provider, String externalId, boolean refresh) {
@@ -93,7 +94,7 @@ public class MusicSourceSearchService {
     public List<SongMatch> matches(long songId, String keyword, Set<MusicProvider> requestedProviders, boolean refresh) {
         Song song = songRepository.findById(songId).orElseThrow(() -> new ApiException("SONG_NOT_FOUND", "歌曲不存在"));
         String query = keyword == null || keyword.isBlank() ? song.getTitle() + " " + song.getArtist() : keyword;
-        SearchOutcome outcome = searchInternal(query, requestedProviders, refresh);
+        SearchOutcome outcome = searchInternal(query, requestedProviders, refresh, false);
         if (!outcome.outcomes().isEmpty()
                 && outcome.outcomes().stream().noneMatch(item -> item.result().success())) {
             propagateTerminalFailure(outcome.outcomes());
@@ -102,7 +103,13 @@ public class MusicSourceSearchService {
         List<SongMatch> matches = result.groups().stream().flatMap(group -> group.sources().stream())
                 .map(track -> new SongMatch(track, matcher.score(song, track)))
                 .sorted(java.util.Comparator.comparingDouble(SongMatch::score).reversed()).limit(30).toList();
-        matches.forEach(match -> storage.saveMatch(songId, match.track(), match.score()));
+        boolean allFresh = !outcome.outcomes().isEmpty()
+                && outcome.outcomes().stream()
+                .filter(item -> item.result().success())
+                .noneMatch(item -> item.result().cached());
+        if (!matches.isEmpty()) {
+            storage.saveMatches(songId, matches, !allFresh);
+        }
         return matches;
     }
 
@@ -230,10 +237,15 @@ public class MusicSourceSearchService {
         }
     }
 
-    private List<TrackGroup> group(List<ProviderResult> results) {
+    private List<TrackGroup> group(List<ProviderResult> results, boolean includeLocalMatches) {
         Map<String, List<ExternalTrack>> grouped = new LinkedHashMap<>();
         results.stream().flatMap(result -> result.tracks().stream())
                 .forEach(track -> grouped.computeIfAbsent(matcher.groupKey(track), ignored -> new ArrayList<>()).add(track));
+        if (!includeLocalMatches) {
+            return grouped.values().stream()
+                    .map(tracks -> new TrackGroup(tracks.getFirst(), List.copyOf(tracks), "LOCAL_MISSING", List.of()))
+                    .toList();
+        }
         Map<String, List<Song>> candidatesByLowerTitle = new java.util.HashMap<>();
         return grouped.values().stream().map(tracks -> {
             ExternalTrack representative = tracks.getFirst();

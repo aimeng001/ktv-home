@@ -15,6 +15,7 @@ public class LibraryBootstrapService {
     private final LibraryScanCoordinator coordinator;
     private final AppProperties props;
     private final LibraryScanSeenPathStore seenPathStore;
+    private LibraryScanStateStore scanStateStore;
 
     public LibraryBootstrapService(LibraryScanCoordinator coordinator, AppProperties props) {
         this(coordinator, props, null);
@@ -28,9 +29,14 @@ public class LibraryBootstrapService {
         this.seenPathStore = seenPathStore;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setScanStateStore(LibraryScanStateStore scanStateStore) {
+        this.scanStateStore = scanStateStore;
+    }
+
     @EventListener(ApplicationReadyEvent.class)
     public void onReady() {
-        if (props.isExternalReadOnly() && seenPathStore != null) {
+        if (props.isExternalReadOnly() && seenPathStore != null && needsOrphanSeenPathCleanup()) {
             Thread.ofVirtual().name("orphan-seen-path-cleaner").start(() -> {
                 try {
                     int cleaned = seenPathStore.cleanOrphanSeenPaths();
@@ -46,6 +52,18 @@ public class LibraryBootstrapService {
         if (!bootstrapped && props.isExternalReadOnly() && props.getScan().isOnStartup()) {
             log.info("曲库已完成过初次导入，根据 scan.on-startup 配置启动后台增量检测扫描");
             coordinator.requestScan();
+        }
+    }
+
+    private boolean needsOrphanSeenPathCleanup() {
+        LibraryScanStateStore store = this.scanStateStore;
+        if (store == null) return true;
+        try {
+            return store.find()
+                    .map(snapshot -> snapshot.state() != LibraryScanStateStore.State.COMPLETED)
+                    .orElse(true);
+        } catch (RuntimeException unavailable) {
+            return true;
         }
     }
 }

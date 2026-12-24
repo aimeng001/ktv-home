@@ -3,7 +3,8 @@ package com.homektv.security;
 import com.homektv.config.AppProperties;
 import com.homektv.common.ApiException;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
@@ -15,6 +16,8 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 管理后台的轻量会话认证。
@@ -37,6 +40,9 @@ public class AdminAuthService {
     private final Map<String, Instant> sessions = new ConcurrentHashMap<>();
     private final Map<String, FailedLoginState> failedLogins = new ConcurrentHashMap<>();
     private final Object authStateGate = new Object();
+    private final AtomicBoolean purgeScheduled = new AtomicBoolean(false);
+    private volatile ScheduledFuture<?> pendingPurge;
+    private TaskScheduler realtimeScheduler;
 
     @Autowired
     public AdminAuthService(AppProperties properties) {
@@ -46,6 +52,22 @@ public class AdminAuthService {
     AdminAuthService(AppProperties properties, Clock clock) {
         this.properties = properties;
         this.clock = clock;
+    }
+
+    @Autowired(required = false)
+    void setRealtimeScheduler(@Qualifier("realtimeScheduler") TaskScheduler realtimeScheduler) {
+        this.realtimeScheduler = realtimeScheduler;
+        schedulePurgeIfNeeded();
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdown() {
+        ScheduledFuture<?> current = this.pendingPurge;
+        this.pendingPurge = null;
+        if (current != null && !current.isDone()) {
+            current.cancel(false);
+        }
+        purgeScheduled.set(false);
     }
 
     public boolean isConfigured() {
@@ -80,6 +102,7 @@ public class AdminAuthService {
                     throw new ApiException("ADMIN_AUTH_RATE_LIMITED", "登录尝试过多，请稍后再试");
                 }
                 recordFailedLogin(key, now);
+                schedulePurgeIfNeeded();
                 throw new ApiException("ADMIN_AUTH_INVALID", "管理员密码错误");
             }
 
@@ -92,6 +115,7 @@ public class AdminAuthService {
             random.nextBytes(tokenBytes);
             String token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes);
             sessions.put(token, now.plus(SESSION_LIFETIME));
+            schedulePurgeIfNeeded();
             return token;
         }
     }
@@ -127,10 +151,27 @@ public class AdminAuthService {
         });
     }
 
-    @Scheduled(fixedDelay = 300_000, scheduler = "realtimeScheduler")
     void purgeExpiredState() {
+        if (sessions.isEmpty() && failedLogins.isEmpty()) {
+            return;
+        }
         synchronized (authStateGate) {
             purgeExpired(Instant.now(clock));
+        }
+        schedulePurgeIfNeeded();
+    }
+
+    private void schedulePurgeIfNeeded() {
+        if (sessions.isEmpty() && failedLogins.isEmpty()) return;
+        TaskScheduler scheduler = this.realtimeScheduler;
+        if (scheduler == null || !purgeScheduled.compareAndSet(false, true)) return;
+        try {
+            pendingPurge = scheduler.schedule(() -> {
+                purgeScheduled.set(false);
+                purgeExpiredState();
+            }, Instant.now().plus(Duration.ofMinutes(5)));
+        } catch (RuntimeException rejected) {
+            purgeScheduled.set(false);
         }
     }
 

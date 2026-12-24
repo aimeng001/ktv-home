@@ -17,9 +17,11 @@ import com.homektv.common.ApiException;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.core.task.TaskRejectedException;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -67,6 +69,13 @@ public class AiLibraryService {
     private final MediaImportRecordRepository importRecordRepository;
     private final AiTaskDispatchFailureRecorder dispatchFailureRecorder;
     private volatile com.homektv.resource.PlaybackPressureMonitor playbackPressureMonitor;
+    private final java.util.concurrent.atomic.AtomicBoolean hasPendingBacklog =
+            new java.util.concurrent.atomic.AtomicBoolean(true);
+    private final java.util.concurrent.atomic.AtomicBoolean drainScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile java.util.concurrent.ScheduledFuture<?> pendingDrain;
+    private volatile boolean shuttingDown = false;
+    private TaskScheduler taskScheduler;
     private org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
     private com.homektv.library.ArtistProfileService artistProfileService;
     @jakarta.persistence.PersistenceContext
@@ -75,6 +84,36 @@ public class AiLibraryService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setPlaybackPressureMonitor(com.homektv.resource.PlaybackPressureMonitor playbackPressureMonitor) {
         this.playbackPressureMonitor = playbackPressureMonitor;
+        if (playbackPressureMonitor != null) {
+            playbackPressureMonitor.addChangeListener(() -> {
+                if (!playbackPressureMonitor.isPlaybackBusy() && hasPendingBacklog.get()) {
+                    schedulePendingDrain();
+                }
+            });
+        }
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setTaskScheduler(@Qualifier("taskScheduler") TaskScheduler taskScheduler) {
+        this.taskScheduler = taskScheduler;
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    void startPendingDrainAfterReady() {
+        if (hasPendingBacklog.get()) {
+            schedulePendingDrain();
+        }
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdown() {
+        shuttingDown = true;
+        java.util.concurrent.ScheduledFuture<?> current = this.pendingDrain;
+        this.pendingDrain = null;
+        if (current != null && !current.isDone()) {
+            current.cancel(false);
+        }
+        drainScheduled.set(false);
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -291,6 +330,9 @@ public class AiLibraryService {
         int attempted = 0;
         try {
             List<AiAnalysisTask> persisted = taskRepository.saveAllAndFlush(newTasks);
+            if (!persisted.isEmpty()) {
+                hasPendingBacklog.set(true);
+            }
             for (AiAnalysisTask task : persisted) {
                 if (attempted < dispatchBudget) {
                     attempted++;
@@ -303,6 +345,7 @@ public class AiLibraryService {
             for (AiAnalysisTask task : newTasks) {
                 try {
                     AiAnalysisTask saved = taskRepository.saveAndFlush(task);
+                    hasPendingBacklog.set(true);
                     if (attempted < dispatchBudget) {
                         attempted++;
                         if (!dispatchAfterCommit(saved.getId())) dispatchRejected++;
@@ -325,13 +368,19 @@ public class AiLibraryService {
     private record BatchWriteResult(int created, int skippedExisting, int dispatchRejected, int dispatchedAttempted) {}
 
     /** Feeds pending backlog tasks into aiBulkExecutor without overflowing its bounded queue. */
-    @Scheduled(fixedDelayString = "${home-ktv.ai.pending-drain-delay-ms:60000}")
     public void drainPendingTasks() {
+        if (!hasPendingBacklog.get() || shuttingDown) return;
         if (playbackPressureMonitor != null && playbackPressureMonitor.isPlaybackBusy()) return;
         int allowance = availablePendingDispatchAllowance();
-        if (allowance <= 0) return;
+        if (allowance <= 0) {
+            schedulePendingDrain();
+            return;
+        }
         List<AiAnalysisTask> pending = taskRepository.findTop100ByStatusOrderByCreatedAtAscIdAsc("pending");
-        if (pending == null || pending.isEmpty()) return;
+        if (pending == null || pending.isEmpty()) {
+            hasPendingBacklog.set(false);
+            return;
+        }
         int limit = Math.min(allowance, pending.size());
         for (int index = 0; index < limit; index++) {
             AiAnalysisTask task = pending.get(index);
@@ -340,8 +389,27 @@ public class AiLibraryService {
                 worker.analyze(task.getId());
             } catch (TaskRejectedException rejected) {
                 // Keep remaining backlog as pending rather than marking thousands failed.
+                hasPendingBacklog.set(true);
+                schedulePendingDrain();
                 break;
             }
+        }
+        if (hasPendingBacklog.get() && pending.size() >= limit && limit > 0) {
+            schedulePendingDrain();
+        }
+    }
+
+    private void schedulePendingDrain() {
+        TaskScheduler scheduler = this.taskScheduler;
+        if (shuttingDown || !hasPendingBacklog.get() || scheduler == null
+                || !drainScheduled.compareAndSet(false, true)) return;
+        try {
+            pendingDrain = scheduler.schedule(() -> {
+                drainScheduled.set(false);
+                drainPendingTasks();
+            }, java.time.Instant.now().plusSeconds(60));
+        } catch (RuntimeException rejected) {
+            drainScheduled.set(false);
         }
     }
 
@@ -358,6 +426,7 @@ public class AiLibraryService {
      * immediate dispatch behavior.
      */
     private boolean dispatchAfterCommit(Long taskId) {
+        hasPendingBacklog.set(true);
         if (!TransactionSynchronizationManager.isSynchronizationActive()
                 || !TransactionSynchronizationManager.isActualTransactionActive()) {
             return dispatch(taskId);
@@ -377,6 +446,7 @@ public class AiLibraryService {
             return true;
         } catch (TaskRejectedException rejected) {
             dispatchFailureRecorder.markQueueRejected(taskId);
+            schedulePendingDrain();
             return false;
         }
     }
@@ -422,6 +492,7 @@ public class AiLibraryService {
         if (!taskRepository.existsByBatchId(batchId)) throw new ApiException("AI_BATCH_NOT_FOUND", "修复批次不存在");
         List<Long> targetIds = taskRepository.findIdsByBatchIdAndStatus(batchId, "paused");
         if (!targetIds.isEmpty()) {
+            hasPendingBacklog.set(true);
             taskRepository.resetBatchStatusToPending(batchId, "paused");
             int limit = Math.min(targetIds.size(), MAX_IMMEDIATE_DISPATCH);
             for (int index = 0; index < limit; index++) dispatchAfterCommit(targetIds.get(index));
@@ -434,6 +505,7 @@ public class AiLibraryService {
         if (!taskRepository.existsByBatchId(batchId)) throw new ApiException("AI_BATCH_NOT_FOUND", "修复批次不存在");
         List<Long> targetIds = taskRepository.findIdsByBatchIdAndStatus(batchId, "failed");
         if (!targetIds.isEmpty()) {
+            hasPendingBacklog.set(true);
             taskRepository.resetBatchStatusToPending(batchId, "failed");
             int limit = Math.min(targetIds.size(), MAX_IMMEDIATE_DISPATCH);
             for (int index = 0; index < limit; index++) dispatchAfterCommit(targetIds.get(index));

@@ -216,11 +216,21 @@ const reviewCanApply=computed(()=>reviewApplyFields.value.some(key=>String(revie
 const reviewFileName=computed(()=>fileName(reviewSong.value?.filePath))
 
 async function initialize(){
-  try{const config=await api.adminMusicSourceConfig();threshold.value=config.autoApplyThreshold??.95}catch{}
   const routeIds=String(route.query.songIds||'').split(',').map(Number).filter(id=>Number.isInteger(id)&&id>0)
-  if(routeIds.length){selectedIds.value=new Set(routeIds);if(routeIds.length===1&&route.query.review==='1'){try{await openStandaloneReview(await api.adminSong(routeIds[0]))}catch{}}}
-  try{const latest=await api.adminLatestMetadataScrape();if(latest.exists)task.value=latest}catch(e){await alertDialog(e.message||'刮削任务加载失败')}
-  if(activeTask.value)schedulePoll(1500)
+  if(routeIds.length)selectedIds.value=new Set(routeIds)
+  const latestPromise=api.adminLatestMetadataScrape().then(async latest=>{
+    if(latest?.defaultAutoApplyThreshold!=null)threshold.value=latest.defaultAutoApplyThreshold
+    else try{const config=await api.adminMusicSourceConfig();threshold.value=config.autoApplyThreshold??.95}catch{}
+    if(latest?.exists)task.value=latest
+    if(activeTask.value)schedulePoll(1500)
+  }).catch(async e=>{
+    try{const config=await api.adminMusicSourceConfig();threshold.value=config.autoApplyThreshold??.95}catch{}
+    await alertDialog(e?.message||'刮削任务加载失败')
+  })
+  const standalonePromise=routeIds.length===1&&route.query.review==='1'
+    ? api.adminSong(routeIds[0]).then(song=>openStandaloneReview(song)).catch(()=>{})
+    : null
+  await Promise.all([latestPromise,standalonePromise].filter(Boolean))
 }
 async function startSelected(){if(!selectedIds.value.size)return;await startTask(false,[...selectedIds.value])}
 async function startAll(){if(!await confirmDialog(`将按 ${formatPercent(threshold.value)} 自动写入阈值刮削全部 KTV 歌曲，低置信结果会进入人工审核。`,{title:'刮削全部歌曲'}))return;await startTask(true,[])}
@@ -256,10 +266,10 @@ async function retryItem(item){itemBusy.value=item.id;try{await api.adminRetryMe
 function setStatus(value){statusFilter.value=value;taskPage.value=0;refreshTask(true)}
 function changeTaskPage(value){taskPage.value=value;refreshTask(true)}
 async function openReview(item){reviewKeyword.value=[item.title,item.artist].filter(Boolean).join(' ');reviewing.value={...item,standalone:false};await loadReviewData(false)}
-async function openStandaloneReview(song){reviewKeyword.value=[song.title,song.artist].filter(Boolean).join(' ');reviewing.value={songId:song.id,title:song.title,artist:song.artist,standalone:true};await loadReviewData(true)}
+async function openStandaloneReview(song){reviewKeyword.value=[song.title,song.artist].filter(Boolean).join(' ');reviewing.value={songId:song.id,title:song.title,artist:song.artist,standalone:true};await loadReviewData(false,song)}
 function closeReview(){if(applying.value)return;stopLyricPreview();reviewRequestGate.invalidate();reviewing.value=null;reviewMatches.value=[];reviewSelected.value=null;reviewManual.value=false;reviewSong.value=null;reviewProvider.value='';reviewKeyword.value='';reviewLoading.value=false;reviewLyricLoading.value=false;lyricSearching.value=false;lyricCandidates.value=[];lyricAligning.value=false;lyricSaving.value=false;lyricAlignStatus.value=null}
 async function searchReview(){if(reviewKeyword.value.length<2){await alertDialog('请输入至少 2 个字符的搜索关键词');return}await loadReviewData(true)}
-async function loadReviewData(refresh){
+async function loadReviewData(refresh,preloadedSong=null){
   if(!reviewing.value)return
   stopLyricPreview()
   lyricAlignStatus.value=null
@@ -271,7 +281,8 @@ async function loadReviewData(refresh){
   reviewLoading.value=true
   try{
     const scopedProvider=reviewProvider.value
-    const [song,result]=await Promise.all([api.adminSong(target.songId),api.adminSongExternalMatches(target.songId,refresh,keyword,scopedProvider?[scopedProvider]:[])])
+    const songPromise=preloadedSong&&preloadedSong.id===target.songId?Promise.resolve(preloadedSong):api.adminSong(target.songId)
+    const [song,result]=await Promise.all([songPromise,api.adminSongExternalMatches(target.songId,refresh,keyword,scopedProvider?[scopedProvider]:[])])
     if(!current())return
     reviewSong.value=song;reviewMatches.value=result.matches||[];reviewProvider.value=scopedProvider
     reviewOriginal.language=song.language||'未知';reviewEdits.language=reviewOriginal.language
@@ -463,9 +474,10 @@ function scoreClass(value){return value>=task.value.autoApplyThreshold?'high':va
 function formatPercent(value){const percent=Number(value||0)*100;return `${Number.isInteger(percent)?percent.toFixed(0):percent.toFixed(1)}%`}
 function formatTime(value){return value?new Date(value).toLocaleString('zh-CN',{hour12:false}):''}
 function fileName(path){return String(path||'').split(/[\\/]/).filter(Boolean).pop()||''}
-function schedulePoll(delay){if(disposed||!task.value?.batchId)return;if(timer)window.clearTimeout(timer);timer=window.setTimeout(()=>{timer=null;refreshTask()},delay)}
-function clearPoll(){disposed=true;pollSerial++;pollController?.abort();pollController=null;if(timer){window.clearTimeout(timer);timer=null}}
-onMounted(initialize)
+function schedulePoll(delay){if(disposed||!task.value?.batchId)return;if(typeof document!=='undefined'&&document.hidden)return;if(timer)window.clearTimeout(timer);timer=window.setTimeout(()=>{timer=null;refreshTask()},delay)}
+function handleVisibilityChange(){if(typeof document==='undefined'||disposed)return;if(document.hidden){if(timer){window.clearTimeout(timer);timer=null}}else if(activeTask.value){refreshTask()}}
+function clearPoll(){disposed=true;pollSerial++;pollController?.abort();pollController=null;if(timer){window.clearTimeout(timer);timer=null}if(typeof document!=='undefined')document.removeEventListener('visibilitychange',handleVisibilityChange)}
+onMounted(()=>{if(typeof document!=='undefined')document.addEventListener('visibilitychange',handleVisibilityChange);initialize()})
 onBeforeUnmount(clearPoll)
 </script>
 

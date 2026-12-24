@@ -161,6 +161,25 @@ class ArtistAvatarRecropWorkerTest {
         verify(profiles, never()).markAvatarCropVersionIfUnchanged(eq("missing1"), anyString(), eq(1));
     }
 
+    @Test
+    void scheduledRecropSleepsAfterEmptyBatchAndResumesOnWake() throws Exception {
+        AppProperties props = new AppProperties();
+        ArtistProfileService profiles = mock(ArtistProfileService.class);
+        AssetWriter assets = newWriter(tempDir.resolve("dormant"), props);
+        CoverImageNormalizer normalizer = new CoverImageNormalizer(
+                bytes -> ArtistAvatarFaceDetector.DetectionResult.unavailable("disabled"));
+        when(profiles.findPendingRecropProfiles(anyInt(), eq(1))).thenReturn(List.of());
+
+        ArtistAvatarRecropWorker worker = new ArtistAvatarRecropWorker(props, profiles, assets, normalizer);
+        worker.scheduledRecrop();
+        worker.scheduledRecrop();
+        verify(profiles, org.mockito.Mockito.times(1)).findPendingRecropProfiles(anyInt(), eq(1));
+
+        worker.wake();
+        worker.scheduledRecrop();
+        verify(profiles, org.mockito.Mockito.times(2)).findPendingRecropProfiles(anyInt(), eq(1));
+    }
+
     private static byte[] encodePng(int w, int h) throws Exception {
         BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
         Graphics2D g = img.createGraphics();

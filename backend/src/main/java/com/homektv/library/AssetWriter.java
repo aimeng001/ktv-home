@@ -42,6 +42,11 @@ public class AssetWriter {
     private final Object artistCoverCapacityLock = new Object();
     private long cachedArtistCoverBytes = -1L;
     private FileTime cachedArtistCoverDirMtime;
+    private volatile Runnable assetMutationListener;
+
+    void setAssetMutationListener(Runnable assetMutationListener) {
+        this.assetMutationListener = assetMutationListener;
+    }
 
     public AssetWriter(AppProperties props) {
         this.props = props;
@@ -390,6 +395,10 @@ public class AssetWriter {
             long previousSize = isArtistCover && Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)
                     ? Files.size(target) : 0L;
             Files.write(target, data);
+            Runnable listener = this.assetMutationListener;
+            if (listener != null) {
+                listener.run();
+            }
             if (isArtistCover) {
                 adjustCachedArtistCoverBytes(data.length - previousSize,
                         dataRoot.toAbsolutePath().normalize().resolve("artist-covers"));

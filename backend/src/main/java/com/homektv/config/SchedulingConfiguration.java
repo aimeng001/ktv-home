@@ -26,7 +26,8 @@ class SchedulingConfiguration {
     @Primary
     TaskScheduler taskScheduler() {
         ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(4);
+        scheduler.setPoolSize(2);
+        scheduler.setDaemon(true);
         scheduler.setThreadNamePrefix("bg-scheduling-");
         scheduler.setErrorHandler(t -> log.error("Uncaught exception in background scheduled task: {}", t.getMessage(), t));
         scheduler.setWaitForTasksToCompleteOnShutdown(true);
@@ -39,7 +40,8 @@ class SchedulingConfiguration {
     @Bean(name = "realtimeScheduler")
     TaskScheduler realtimeScheduler() {
         ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(2);
+        scheduler.setPoolSize(1);
+        scheduler.setDaemon(true);
         scheduler.setThreadNamePrefix("rt-scheduling-");
         scheduler.setErrorHandler(t -> log.error("Uncaught exception in realtime scheduled task: {}", t.getMessage(), t));
         scheduler.setWaitForTasksToCompleteOnShutdown(true);

@@ -6,14 +6,18 @@ import com.homektv.repo.SongRepository;
 import com.homektv.common.ApiException;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.event.EventListener;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.ResultSet;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -22,6 +26,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -36,8 +42,38 @@ public class MusicMetadataScrapeService {
     private final MusicMetadataScrapeWorker worker;
     private final MusicMetadataApplyService applyService;
     private final ObjectMapper mapper;
+    private final AtomicBoolean hasActiveReclaimWork = new AtomicBoolean(true);
+    private final AtomicBoolean reclaimScheduled = new AtomicBoolean(false);
+    private volatile ScheduledFuture<?> pendingReclaim;
+    private volatile boolean shuttingDown = false;
+    private TaskScheduler taskScheduler;
+    private long recoveryDelayMs = 30_000L;
     @PersistenceContext
     private EntityManager entityManager;
+
+    @Autowired(required = false)
+    void setTaskScheduler(@Qualifier("taskScheduler") TaskScheduler taskScheduler) {
+        this.taskScheduler = taskScheduler;
+        if (hasActiveReclaimWork.get()) {
+            scheduleReclaimIfActive();
+        }
+    }
+
+    @Autowired(required = false)
+    void setRecoveryDelayMs(@Value("${home-ktv.metadata-scrape.recovery-delay-ms:30000}") long recoveryDelayMs) {
+        this.recoveryDelayMs = Math.max(5_000L, recoveryDelayMs);
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdown() {
+        shuttingDown = true;
+        ScheduledFuture<?> current = this.pendingReclaim;
+        this.pendingReclaim = null;
+        if (current != null && !current.isDone()) {
+            current.cancel(false);
+        }
+        reclaimScheduled.set(false);
+    }
 
     public MusicMetadataScrapeService(JdbcTemplate jdbc, SongRepository songRepository,
                                       MusicSourceConfigService configService, MusicMetadataScrapeWorker worker,
@@ -196,53 +232,83 @@ public class MusicMetadataScrapeService {
 
     private record InsertionStats(int inserted, int skippedExisting) {}
 
+    private static final String BATCH_SUMMARY_COLUMNS = """
+            id,mode,status,auto_apply_threshold,skipped_existing,created_at,started_at,finished_at,updated_at,
+            total_count,auto_applied_count,manual_applied_count,review_count,failed_count,pending_count,processing_count
+            """;
+    private static final String ITEM_LIST_COLUMNS = """
+            id,song_id,original_title,original_artist,status,provider,external_id,match_score,error_message,result_json
+            """;
+
     public Map<String, Object> latest() {
-        List<String> ids = jdbc.query("SELECT id FROM music_metadata_scrape_batches ORDER BY created_at DESC LIMIT 1",
-                (rs, index) -> rs.getString(1));
-        return ids.isEmpty() ? Map.of("exists", false) : details(ids.getFirst(), "", 0, 20);
+        double defaultThreshold = defaultAutoApplyThreshold();
+        Map<String, Object> batch = jdbc.query(
+                "SELECT " + BATCH_SUMMARY_COLUMNS + " FROM music_metadata_scrape_batches ORDER BY created_at DESC LIMIT 1",
+                rs -> rs.next() ? batchRow(rs) : null);
+        if (batch == null) {
+            Map<String, Object> empty = new LinkedHashMap<>();
+            empty.put("exists", false);
+            empty.put("defaultAutoApplyThreshold", defaultThreshold);
+            return empty;
+        }
+        Map<String, Object> response = detailsForBatch(batch, "", 0, 20);
+        response.put("defaultAutoApplyThreshold", defaultThreshold);
+        return response;
     }
 
     public Map<String, Object> details(String batchId, String status, int page, int size) {
-        requireBatch(batchId);
+        String filter = normalizeStatusFilter(status);
+        Map<String, Object> batch = jdbc.query(
+                "SELECT " + BATCH_SUMMARY_COLUMNS + " FROM music_metadata_scrape_batches WHERE id=?",
+                rs -> rs.next() ? batchRow(rs) : null, batchId);
+        if (batch == null) throw new ApiException("METADATA_SCRAPE_NOT_FOUND", "刮削任务不存在");
+        return detailsForBatch(batch, filter, page, size);
+    }
+
+    private Map<String, Object> detailsForBatch(Map<String, Object> batch, String filter, int page, int size) {
         int safePage = Math.max(0, page);
         int safeSize = Math.max(1, Math.min(size, 100));
+        String batchId = (String) batch.get("batchId");
+        long filtered = filteredCount(batch, filter);
+        List<Map<String, Object>> items = filter.isEmpty()
+                ? jdbc.query("SELECT " + ITEM_LIST_COLUMNS + " FROM music_metadata_scrape_items WHERE batch_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
+                (rs, index) -> itemSummaryRow(rs), batchId, safeSize, safePage * safeSize)
+                : jdbc.query("SELECT " + ITEM_LIST_COLUMNS + " FROM music_metadata_scrape_items WHERE batch_id=? AND status=? ORDER BY id DESC LIMIT ? OFFSET ?",
+                (rs, index) -> itemSummaryRow(rs), batchId, filter, safeSize, safePage * safeSize);
+        batch.put("exists", true);
+        batch.put("items", items);
+        batch.put("page", safePage);
+        batch.put("totalPages", Math.max(1, (int) Math.ceil(filtered / (double) safeSize)));
+        return batch;
+    }
+
+    private static String normalizeStatusFilter(String status) {
         String filter = status == null ? "" : status.strip().toUpperCase();
         if (!filter.isEmpty() && !ITEM_STATUSES.contains(filter))
             throw new ApiException("METADATA_SCRAPE_STATUS_INVALID", "刮削状态筛选无效");
-        Map<String, Object> batch = jdbc.query("""
-                SELECT id,mode,status,auto_apply_threshold,skipped_existing,created_at,started_at,finished_at,updated_at
-                FROM music_metadata_scrape_batches WHERE id=?
-                """, rs -> rs.next() ? batchRow(rs) : null, batchId);
-        if (batch == null) throw new ApiException("METADATA_SCRAPE_NOT_FOUND", "刮削任务不存在");
-        Map<String, Long> counts = new LinkedHashMap<>();
-        for (String itemStatus : ITEM_STATUSES) counts.put(itemStatus, 0L);
-        jdbc.query("SELECT status,COUNT(*) amount FROM music_metadata_scrape_items WHERE batch_id=? GROUP BY status",
-                (org.springframework.jdbc.core.RowCallbackHandler) rs ->
-                        counts.put(rs.getString("status"), rs.getLong("amount")), batchId);
-        long total = counts.values().stream().mapToLong(Long::longValue).sum();
-        long completed = counts.get("AUTO_APPLIED") + counts.get("REVIEW") + counts.get("MANUAL_APPLIED") + counts.get("FAILED");
-        String where = filter.isEmpty() ? "" : " AND status=?";
-        Object[] countArgs = filter.isEmpty() ? new Object[]{batchId} : new Object[]{batchId, filter};
-        Long filtered = jdbc.queryForObject("SELECT COUNT(*) FROM music_metadata_scrape_items WHERE batch_id=?" + where,
-                Long.class, countArgs);
-        List<Map<String, Object>> items = filter.isEmpty()
-                ? jdbc.query("SELECT * FROM music_metadata_scrape_items WHERE batch_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
-                (rs, index) -> itemRow(rs), batchId, safeSize, safePage * safeSize)
-                : jdbc.query("SELECT * FROM music_metadata_scrape_items WHERE batch_id=? AND status=? ORDER BY id DESC LIMIT ? OFFSET ?",
-                (rs, index) -> itemRow(rs), batchId, filter, safeSize, safePage * safeSize);
-        batch.put("exists", true);
-        batch.put("total", total);
-        batch.put("completed", completed);
-        batch.put("autoApplied", counts.get("AUTO_APPLIED"));
-        batch.put("manualApplied", counts.get("MANUAL_APPLIED"));
-        batch.put("review", counts.get("REVIEW"));
-        batch.put("failed", counts.get("FAILED"));
-        batch.put("pending", counts.get("PENDING"));
-        batch.put("processing", counts.get("PROCESSING"));
-        batch.put("items", items);
-        batch.put("page", safePage);
-        batch.put("totalPages", Math.max(1, (int) Math.ceil((filtered == null ? 0 : filtered) / (double) safeSize)));
-        return batch;
+        return filter;
+    }
+
+    private static long filteredCount(Map<String, Object> batch, String filter) {
+        return switch (filter) {
+            case "" -> ((Number) batch.get("total")).longValue();
+            case "AUTO_APPLIED" -> ((Number) batch.get("autoApplied")).longValue();
+            case "MANUAL_APPLIED" -> ((Number) batch.get("manualApplied")).longValue();
+            case "REVIEW" -> ((Number) batch.get("review")).longValue();
+            case "FAILED" -> ((Number) batch.get("failed")).longValue();
+            case "PENDING" -> ((Number) batch.get("pending")).longValue();
+            case "PROCESSING" -> ((Number) batch.get("processing")).longValue();
+            default -> 0L;
+        };
+    }
+
+    private double defaultAutoApplyThreshold() {
+        try {
+            MusicSourceConfig config = configService.getConfig();
+            return config == null ? 0.95 : config.autoApplyThreshold();
+        } catch (RuntimeException ex) {
+            return 0.95;
+        }
     }
 
     @Transactional
@@ -361,9 +427,43 @@ public class MusicMetadataScrapeService {
         return new LinkedHashSet<>(jdbc.query(sql, (rs, index) -> rs.getLong(1), params.toArray()));
     }
 
-    @Scheduled(fixedDelayString = "${home-ktv.metadata-scrape.recovery-delay-ms:30000}")
+    void scheduledReclaimExpiredItems() {
+        if (!hasActiveReclaimWork.get() || shuttingDown) {
+            return;
+        }
+        reclaimExpiredItems();
+        if (hasActiveReclaimWork.get()) {
+            scheduleReclaimIfActive();
+        }
+    }
+
+    private void scheduleReclaimIfActive() {
+        TaskScheduler scheduler = this.taskScheduler;
+        if (shuttingDown || !hasActiveReclaimWork.get() || scheduler == null
+                || !reclaimScheduled.compareAndSet(false, true)) return;
+        try {
+            pendingReclaim = scheduler.schedule(() -> {
+                reclaimScheduled.set(false);
+                scheduledReclaimExpiredItems();
+            }, Instant.now().plusMillis(recoveryDelayMs));
+        } catch (RuntimeException rejected) {
+            reclaimScheduled.set(false);
+        }
+    }
+
     @Transactional
     public int reclaimExpiredItems() {
+        Boolean hasActive = jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1 FROM music_metadata_scrape_batches
+                    WHERE status = 'RUNNING' OR processing_count > 0
+                )
+                """, Boolean.class);
+        if (!Boolean.TRUE.equals(hasActive)) {
+            hasActiveReclaimWork.set(false);
+            return 0;
+        }
+        hasActiveReclaimWork.set(true);
         return jdbc.update("""
                 UPDATE music_metadata_scrape_items
                 SET status='PENDING',lease_owner=NULL,lease_until=NULL,claim_token=NULL,updated_at=now()
@@ -374,6 +474,7 @@ public class MusicMetadataScrapeService {
 
     @EventListener(ApplicationReadyEvent.class)
     public void recoverInterruptedBatches() {
+        hasActiveReclaimWork.set(true);
         reclaimExpiredItems();
         int reclaimedRunning = jdbc.update("""
                 UPDATE music_metadata_scrape_items item
@@ -419,6 +520,8 @@ public class MusicMetadataScrapeService {
     }
 
     private void dispatchAfterCommit(String batchId) {
+        hasActiveReclaimWork.set(true);
+        scheduleReclaimIfActive();
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
             worker.process(batchId);
             return;
@@ -430,6 +533,15 @@ public class MusicMetadataScrapeService {
     }
 
     private Map<String, Object> batchRow(ResultSet rs) throws java.sql.SQLException {
+        long total = rs.getLong("total_count");
+        long autoApplied = rs.getLong("auto_applied_count");
+        long manualApplied = rs.getLong("manual_applied_count");
+        long review = rs.getLong("review_count");
+        long failed = rs.getLong("failed_count");
+        long pending = rs.getLong("pending_count");
+        long processing = rs.getLong("processing_count");
+        long completed = autoApplied + manualApplied + review + failed;
+
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("batchId", rs.getString("id"));
         row.put("mode", rs.getString("mode"));
@@ -440,10 +552,18 @@ public class MusicMetadataScrapeService {
         row.put("startedAt", rs.getObject("started_at", OffsetDateTime.class));
         row.put("finishedAt", rs.getObject("finished_at", OffsetDateTime.class));
         row.put("updatedAt", rs.getObject("updated_at", OffsetDateTime.class));
+        row.put("total", total);
+        row.put("completed", completed);
+        row.put("autoApplied", autoApplied);
+        row.put("manualApplied", manualApplied);
+        row.put("review", review);
+        row.put("failed", failed);
+        row.put("pending", pending);
+        row.put("processing", processing);
         return row;
     }
 
-    private Map<String, Object> itemRow(ResultSet rs) throws java.sql.SQLException {
+    private Map<String, Object> itemSummaryRow(ResultSet rs) throws java.sql.SQLException {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("id", rs.getLong("id"));
         row.put("songId", rs.getObject("song_id", Long.class));
@@ -457,6 +577,11 @@ public class MusicMetadataScrapeService {
         String result = rs.getString("result_json");
         try { row.put("result", result == null ? null : mapper.readTree(result)); }
         catch (Exception ignored) { row.put("result", null); }
+        return row;
+    }
+
+    private Map<String, Object> itemRow(ResultSet rs) throws java.sql.SQLException {
+        Map<String, Object> row = itemSummaryRow(rs);
         row.put("startedAt", rs.getObject("started_at", OffsetDateTime.class));
         row.put("finishedAt", rs.getObject("finished_at", OffsetDateTime.class));
         return row;
@@ -464,23 +589,39 @@ public class MusicMetadataScrapeService {
 
     public com.homektv.common.BackgroundJobSummary jobStatus() {
         try {
-            Map<String, Object> latest = latest();
-            if (!Boolean.TRUE.equals(latest.get("exists"))) {
+            Map<String, Object> row = jdbc.query("""
+                    SELECT id,status,total_count,auto_applied_count,manual_applied_count,review_count,
+                           failed_count,pending_count,processing_count
+                    FROM music_metadata_scrape_batches
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """, rs -> {
+                if (!rs.next()) return null;
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("batchId", rs.getString("id"));
+                out.put("status", rs.getString("status"));
+                out.put("total", rs.getLong("total_count"));
+                out.put("completed", rs.getLong("auto_applied_count") + rs.getLong("manual_applied_count")
+                        + rs.getLong("review_count") + rs.getLong("failed_count"));
+                out.put("failed", rs.getLong("failed_count"));
+                out.put("pending", rs.getLong("pending_count"));
+                out.put("processing", rs.getLong("processing_count"));
+                return out;
+            });
+            if (row == null) {
                 return new com.homektv.common.BackgroundJobSummary(
                         "metadata-scrape", "在线元数据刮削", "IDLE", false, 0, 0, 0, 0, true, true, Map.of());
             }
-            @SuppressWarnings("unchecked")
-            Map<String, Object> counts = (Map<String, Object>) latest.getOrDefault("counts", Map.of());
-            long total = ((Number) counts.getOrDefault("total", 0)).longValue();
-            long pending = ((Number) counts.getOrDefault("pending", 0)).longValue();
-            long processing = ((Number) counts.getOrDefault("processing", 0)).longValue();
-            long failed = ((Number) counts.getOrDefault("failed", 0)).longValue();
-            long completed = Math.max(0L, total - pending - processing);
-            String status = String.valueOf(latest.getOrDefault("status", "IDLE"));
+            long total = ((Number) row.get("total")).longValue();
+            long pending = ((Number) row.get("pending")).longValue();
+            long processing = ((Number) row.get("processing")).longValue();
+            long failed = ((Number) row.get("failed")).longValue();
+            long completed = ((Number) row.get("completed")).longValue();
+            String status = String.valueOf(row.getOrDefault("status", "IDLE"));
             boolean running = "RUNNING".equalsIgnoreCase(status);
             return new com.homektv.common.BackgroundJobSummary(
                     "metadata-scrape", "在线元数据刮削", status, running, total, completed, failed, pending + processing,
-                    true, true, Map.of("batchId", String.valueOf(latest.getOrDefault("batchId", ""))));
+                    true, true, Map.of("batchId", String.valueOf(row.getOrDefault("batchId", ""))));
         } catch (Exception ex) {
             return new com.homektv.common.BackgroundJobSummary(
                     "metadata-scrape", "在线元数据刮削", "UNKNOWN", false, 0, 0, 0, 0, true, true, Map.of());

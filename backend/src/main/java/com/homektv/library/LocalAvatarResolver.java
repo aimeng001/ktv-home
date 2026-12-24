@@ -41,6 +41,7 @@ public class LocalAvatarResolver {
     private final AssetWriter assetWriter;
     private final ArtistProfileService profileService;
     private CoverImageNormalizer coverImageNormalizer;
+    private ArtistAvatarRecropWorker artistAvatarRecropWorker;
     private final AtomicBoolean resolving = new AtomicBoolean(false);
 
     public LocalAvatarResolver(AppProperties props, AssetWriter assetWriter, ArtistProfileService profileService) {
@@ -54,12 +55,25 @@ public class LocalAvatarResolver {
         this.coverImageNormalizer = coverImageNormalizer;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setArtistAvatarRecropWorker(ArtistAvatarRecropWorker artistAvatarRecropWorker) {
+        this.artistAvatarRecropWorker = artistAvatarRecropWorker;
+    }
+
     /**
      * Resolves and imports avatars from all candidate local directories into application-owned cache.
      *
      * @return count of successfully matched and ready artist avatars
      */
     public int resolveAllCandidates() {
+        return resolveAllCandidates(true);
+    }
+
+    /**
+     * Resolves local avatars while optionally skipping source-library portrait subfolders
+     * so automatic startup/post-scan refreshes never wake sleeping external HDDs.
+     */
+    public int resolveAllCandidates(boolean includeSourceLibrary) {
         if (!resolving.compareAndSet(false, true)) {
             log.info("本地歌手头像匹配任务正在执行中，跳过重复触发");
             return 0;
@@ -67,7 +81,7 @@ public class LocalAvatarResolver {
         try {
             profileService.requeueMissingCachedAvatars(assetWriter);
             int reclaimed = reclaimExistingCachedAvatars();
-            List<Path> candidateRoots = collectCandidateDirectories();
+            List<Path> candidateRoots = collectCandidateDirectories(includeSourceLibrary);
             if (candidateRoots.isEmpty()) return reclaimed;
 
             Map<String, Path> imageIndex = new HashMap<>();
@@ -166,6 +180,9 @@ public class LocalAvatarResolver {
             }
         }
         if (reclaimed > 0) {
+            if (artistAvatarRecropWorker != null) {
+                artistAvatarRecropWorker.wake();
+            }
             log.info("从 /data/artist-covers 既有缓存反向复用恢复 {} 位歌手头像", reclaimed);
         }
         return reclaimed;
@@ -264,6 +281,10 @@ public class LocalAvatarResolver {
     }
 
     public List<Path> collectCandidateDirectories() {
+        return collectCandidateDirectories(true);
+    }
+
+    public List<Path> collectCandidateDirectories(boolean includeSourceLibrary) {
         List<Path> paths = new ArrayList<>();
         // 1. avatar-library 独立头像库目录
         if (props.getAvatarLibraryPath() != null && !props.getAvatarLibraryPath().isBlank()) {
@@ -272,15 +293,16 @@ public class LocalAvatarResolver {
                 paths.add(p);
             }
         }
-        // 2. data 目录（内部由 indexDirectory 自动跳过 EXCLUDED_DIRS 系统子目录）
-        if (props.getDataPath() != null && !props.getDataPath().isBlank()) {
+        // 2. data 目录（仅手动全量扫描时检索，避免启动/后台刷新递归遍历 /data；自动跳过 EXCLUDED_DIRS）
+        if (includeSourceLibrary && props.getDataPath() != null && !props.getDataPath().isBlank()) {
             Path dataDir = Path.of(props.getDataPath());
             if (Files.isDirectory(dataDir)) {
                 paths.add(dataDir);
             }
         }
-        // 3. source-music 目录下的写真/头像子目录
-        if (props.getSourceLibraryPath() != null && !props.getSourceLibraryPath().isBlank()) {
+        // 3. source-music 目录下的写真/头像子目录（自动后台刷新在 EXTERNAL_READ_ONLY 模式下跳过，避免唤醒机械盘）
+        boolean scanSourceLibrary = includeSourceLibrary || !LibraryModePolicy.isExternalReadOnly(props);
+        if (scanSourceLibrary && props.getSourceLibraryPath() != null && !props.getSourceLibraryPath().isBlank()) {
             Path src = Path.of(props.getSourceLibraryPath());
             if (Files.isDirectory(src)) {
                 for (String sub : List.of("avatars", "artist-covers", "artist-packs", "歌手头像", "歌手写真")) {

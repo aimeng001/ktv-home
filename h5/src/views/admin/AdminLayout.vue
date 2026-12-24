@@ -94,14 +94,14 @@ function handleAuthRequired() {
 
 onMounted(async () => {
   window.addEventListener('home-ktv-admin-auth-required', handleAuthRequired)
-  try {
-    const status = await api.adminAuthStatus()
-    if (!status?.authenticated) handleAuthRequired()
-  } catch {
-    // The API client handles expired admin sessions and redirects via the event above.
+  const authPromise = Promise.resolve().then(() => api.adminAuthStatus())
+  const releasePromise = Promise.resolve().then(() => api.releaseInfo())
+  const [authResult, releaseResult] = await Promise.allSettled([authPromise, releasePromise])
+  if (authResult.status === 'fulfilled' && !authResult.value?.authenticated) {
+    handleAuthRequired()
   }
-  try {
-    const info = await api.releaseInfo()
+  if (releaseResult.status === 'fulfilled') {
+    const info = releaseResult.value
     const noticeId = info?.announcement?.id
     const packageAvailable = info?.tv?.arm64V8a?.available || info?.tv?.armeabiV7a?.available
     releaseInfo.value = info
@@ -110,8 +110,6 @@ onMounted(async () => {
       localStorage.getItem(READ_KEY) !== noticeId &&
       sessionStorage.getItem(DISMISSED_KEY) !== noticeId
     )
-  } catch {
-    // Release notices must never block the administration UI.
   }
 })
 

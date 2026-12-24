@@ -57,6 +57,11 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 const PRELOAD_HOLD_MS = 500
 const DEFAULT_LINE_DURATION_MS = 4500
+const INTRO_LEAD_IN_MS = 10000
+const INTERLUDE_HIDE_MIN_GAP_MS = 12000
+const INTERLUDE_HOLD_AFTER_END_MS = 1500
+const COUNTDOWN_LEAD_IN_MS = 4000
+const INTERLUDE_COUNTDOWN_MIN_GAP_MS = 8000
 const MAX_MEDIA_EXTRAPOLATION_MS = 120
 const MAX_FALLBACK_EXTRAPOLATION_MS = 1500
 const SWEEP_BLEED_PX = 20
@@ -202,6 +207,12 @@ const lineAnchorsCache = computed(() => {
   })
 })
 
+function computeExplicitOrFallbackEndMs(line) {
+  const start = lineStartMs(line)
+  const explicitEnd = Number(line?.endMs)
+  return Number.isFinite(explicitEnd) && explicitEnd > start ? explicitEnd : start + 3000
+}
+
 function computeSlotState(pos) {
   const lines = props.lyricLines
   if (!lines || !lines.length) {
@@ -214,24 +225,52 @@ function computeSlotState(pos) {
   let bottomActive = false
 
   if (idx < 0) {
-    topIdx = 0
-    bottomIdx = lines.length > 1 ? 1 : -1
+    const firstStart = lineStartMs(lines[0])
+    if (pos >= firstStart - INTRO_LEAD_IN_MS) {
+      topIdx = 0
+      bottomIdx = lines.length > 1 ? 1 : -1
+    }
   } else {
-    const start = lineStartMs(lines[idx])
-    const end = lineEndMs(lines, idx)
-    const dur = Math.max(1, end - start)
-    const shouldPreload = idx === 0
-      || pos >= start + PRELOAD_HOLD_MS
-      || pos >= start + dur * 0.4
-    const nextIdx = idx + 1 < lines.length ? idx + 1 : -1
-    if (idx % 2 === 0) {
-      topIdx = idx
-      bottomIdx = shouldPreload ? nextIdx : idx - 1
-      topActive = true
-    } else {
-      topIdx = shouldPreload ? nextIdx : idx - 1
-      bottomIdx = idx
-      bottomActive = true
+    let handledInterlude = false
+    if (idx < lines.length - 1) {
+      const curEnd = computeExplicitOrFallbackEndMs(lines[idx])
+      const nextIdx = idx + 1
+      const nextStart = lineStartMs(lines[nextIdx])
+      if (nextStart - curEnd >= INTERLUDE_HIDE_MIN_GAP_MS) {
+        if (pos >= curEnd + INTERLUDE_HOLD_AFTER_END_MS && pos < nextStart - INTRO_LEAD_IN_MS) {
+          topIdx = -1
+          bottomIdx = -1
+          handledInterlude = true
+        } else if (pos >= nextStart - INTRO_LEAD_IN_MS && pos < nextStart) {
+          const afterNextIdx = nextIdx + 1 < lines.length ? nextIdx + 1 : -1
+          if (nextIdx % 2 === 0) {
+            topIdx = nextIdx
+            bottomIdx = afterNextIdx
+          } else {
+            bottomIdx = nextIdx
+            topIdx = afterNextIdx
+          }
+          handledInterlude = true
+        }
+      }
+    }
+    if (!handledInterlude) {
+      const start = lineStartMs(lines[idx])
+      const end = lineEndMs(lines, idx)
+      const dur = Math.max(1, end - start)
+      const shouldPreload = idx === 0
+        || pos >= start + PRELOAD_HOLD_MS
+        || pos >= start + dur * 0.4
+      const nextIdx = idx + 1 < lines.length ? idx + 1 : -1
+      if (idx % 2 === 0) {
+        topIdx = idx
+        bottomIdx = shouldPreload ? nextIdx : idx - 1
+        topActive = true
+      } else {
+        topIdx = shouldPreload ? nextIdx : idx - 1
+        bottomIdx = idx
+        bottomActive = true
+      }
     }
   }
 
@@ -239,7 +278,7 @@ function computeSlotState(pos) {
   let align = 'left'
   if (props.isPlaying) {
     const firstStart = lineStartMs(lines[0])
-    if (firstStart >= 3000 && pos < firstStart && pos >= firstStart - 4000) {
+    if (firstStart >= 3000 && pos < firstStart && pos >= firstStart - COUNTDOWN_LEAD_IN_MS) {
       const remainMs = firstStart - pos
       dots = remainMs > 3000 ? 1 : remainMs > 2000 ? 2 : remainMs > 1000 ? 3 : 4
       align = 'left'
@@ -247,12 +286,9 @@ function computeSlotState(pos) {
       const cur = lines[idx]
       const nextIdx = idx + 1
       const next = lines[nextIdx]
-      const explicitCurEnd = Number(cur?.endMs)
-      const curEnd = Number.isFinite(explicitCurEnd) && explicitCurEnd > lineStartMs(cur)
-        ? explicitCurEnd
-        : lineStartMs(cur) + 3000
+      const curEnd = computeExplicitOrFallbackEndMs(cur)
       const nextStart = lineStartMs(next)
-      if (nextStart - curEnd >= 8000 && pos >= curEnd && pos >= nextStart - 4000 && pos < nextStart) {
+      if (nextStart - curEnd >= INTERLUDE_COUNTDOWN_MIN_GAP_MS && pos >= curEnd && pos >= nextStart - COUNTDOWN_LEAD_IN_MS && pos < nextStart) {
         const remainMs = nextStart - pos
         dots = remainMs > 3000 ? 1 : remainMs > 2000 ? 2 : remainMs > 1000 ? 3 : 4
         align = nextIdx % 2 === 0 ? 'left' : 'right'

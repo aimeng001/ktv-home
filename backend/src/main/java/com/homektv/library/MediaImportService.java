@@ -73,16 +73,8 @@ public class MediaImportService {
     private final LibraryScanService scanService;
     private final SettingService settingService;
     private final MediaTranscoder mediaTranscoder;
-    private final ExecutorService transcodeExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread thread = new Thread(r, "source-library-transcode");
-        thread.setDaemon(true);
-        return thread;
-    });
-    private final ExecutorService scanExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread thread = new Thread(r, "source-library-scan");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private final ExecutorService transcodeExecutor = com.homektv.common.LazyExecutors.singleThreadExecutor("source-library-transcode");
+    private final ExecutorService scanExecutor = com.homektv.common.LazyExecutors.singleThreadExecutor("source-library-scan");
     private final AtomicReference<SourceScanProgress> scanProgress = new AtomicReference<>(SourceScanProgress.idle());
     private final Object scanStartLock = new Object();
     private boolean scanScheduled;

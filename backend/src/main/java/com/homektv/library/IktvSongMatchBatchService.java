@@ -2,6 +2,7 @@ package com.homektv.library;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.stereotype.Service;
@@ -45,6 +46,12 @@ public final class IktvSongMatchBatchService {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final CatalogRevisionService catalogRevisionService;
+    private volatile IktvSongMatchWorker songMatchWorker;
+
+    @Autowired(required = false)
+    void setSongMatchWorker(IktvSongMatchWorker songMatchWorker) {
+        this.songMatchWorker = songMatchWorker;
+    }
 
     public IktvSongMatchBatchService(JdbcTemplate jdbc,
                                      PlatformTransactionManager transactionManager,
@@ -561,7 +568,7 @@ public final class IktvSongMatchBatchService {
     }
 
     public RollbackResult resume() {
-        return transaction.execute(status -> {
+        RollbackResult result = transaction.execute(status -> {
             String[] paused = jdbc.query("""
                     SELECT paused_snapshot_version, paused_by_batch_id
                       FROM iktv_reference_fusion_control WHERE singleton_id = 1 FOR UPDATE
@@ -593,6 +600,11 @@ public final class IktvSongMatchBatchService {
             }
             return new RollbackResult(batchId == null ? 0 : batchId, "RESUMED", 0, 0, 0, 0);
         });
+        IktvSongMatchWorker worker = this.songMatchWorker;
+        if (result != null && "RESUMED".equals(result.state()) && worker != null) {
+            worker.wake();
+        }
+        return result;
     }
 
     public FusionStatus status() {

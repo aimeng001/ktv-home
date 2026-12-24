@@ -24,7 +24,7 @@ class ArtistProfileBootstrapTest {
         ArtistGenderMatcher matcher = mock(ArtistGenderMatcher.class);
         when(credits.reconcileValidSongs()).thenReturn(1);
         when(profiles.backfillFromSongs()).thenReturn(2);
-        when(localAvatarResolver.resolveAllCandidates()).thenReturn(3);
+        when(localAvatarResolver.resolveAllCandidates(false)).thenReturn(3);
         when(matcher.applyDictionary()).thenReturn(4);
 
         ArtistProfileBootstrap bootstrap = new ArtistProfileBootstrap(
@@ -37,7 +37,7 @@ class ArtistProfileBootstrapTest {
         order.verify(profiles).backfillFromSongs();
         order.verify(dictionary).seedBuiltin();
         order.verify(matcher).applyDictionary();
-        order.verify(localAvatarResolver).resolveAllCandidates();
+        order.verify(localAvatarResolver).resolveAllCandidates(false);
         order.verify(avatarJobs).enqueuePendingProfilesAfterCommit();
         order.verify(projection).refresh();
     }
@@ -49,7 +49,7 @@ class ArtistProfileBootstrapTest {
         ArtistCreditReconciliationService credits = mock(ArtistCreditReconciliationService.class);
         ArtistAvatarJobService avatarJobs = mock(ArtistAvatarJobService.class);
         when(credits.reconcileValidSongs()).thenReturn(42);
-        when(localAvatarResolver.resolveAllCandidates()).thenReturn(5);
+        when(localAvatarResolver.resolveAllCandidates(false)).thenReturn(5);
 
         ArtistProfileBootstrap bootstrap = new ArtistProfileBootstrap(
                 profiles, localAvatarResolver, credits, avatarJobs, Runnable::run);
@@ -58,7 +58,7 @@ class ArtistProfileBootstrapTest {
 
         verify(credits, times(1)).reconcileValidSongs();
         verify(profiles, times(2)).backfillFromSongs();
-        verify(localAvatarResolver, times(2)).resolveAllCandidates();
+        verify(localAvatarResolver, times(2)).resolveAllCandidates(false);
         verify(avatarJobs, times(2)).enqueuePendingProfilesAfterCommit();
     }
 
@@ -98,7 +98,7 @@ class ArtistProfileBootstrapTest {
         bootstrap.retryRejectedRefresh();
 
         verify(profiles).backfillFromSongs();
-        verify(localAvatarResolver).resolveAllCandidates();
+        verify(localAvatarResolver).resolveAllCandidates(false);
         verify(avatarJobs).enqueuePendingProfilesAfterCommit();
     }
 
@@ -119,5 +119,34 @@ class ArtistProfileBootstrapTest {
 
         verify(profiles, times(2)).backfillFromSongs();
         verify(avatarJobs).enqueuePendingProfilesAfterCommit();
+    }
+
+    @Test
+    void startupSkipsFullRefreshWhenPersistentWatermarksAreCurrent() {
+        ArtistProfileService profiles = mock(ArtistProfileService.class);
+        LocalAvatarResolver localAvatarResolver = mock(LocalAvatarResolver.class);
+        ArtistCreditReconciliationService credits = mock(ArtistCreditReconciliationService.class);
+        ArtistAvatarJobService avatarJobs = mock(ArtistAvatarJobService.class);
+        ArtistDirectoryProjectionService projection = mock(ArtistDirectoryProjectionService.class);
+        RuntimeBootstrapWatermarkStore watermarkStore = mock(RuntimeBootstrapWatermarkStore.class);
+        when(watermarkStore.isUpToDate(RuntimeBootstrapWatermarkStore.ARTIST_PROFILE_BOOTSTRAP)).thenReturn(true);
+        when(watermarkStore.isCompleted(RuntimeBootstrapWatermarkStore.ARTIST_CREDITS_RECONCILED)).thenReturn(true);
+
+        ArtistProfileBootstrap bootstrap = new ArtistProfileBootstrap(
+                profiles, localAvatarResolver, credits, avatarJobs, Runnable::run, projection, null, null);
+        bootstrap.setWatermarkStore(watermarkStore);
+        bootstrap.backfill();
+
+        verify(profiles, times(0)).backfillFromSongs();
+        verify(credits, times(0)).reconcileValidSongs();
+        verify(localAvatarResolver, times(0)).resolveAllCandidates(false);
+        verify(projection, times(0)).refresh();
+
+        bootstrap.refreshAfterScan();
+        verify(profiles, times(1)).backfillFromSongs();
+        verify(localAvatarResolver, times(1)).resolveAllCandidates(false);
+        verify(projection, times(1)).refresh();
+        verify(credits, times(0)).reconcileValidSongs();
+        verify(watermarkStore).markCurrent(RuntimeBootstrapWatermarkStore.ARTIST_PROFILE_BOOTSTRAP);
     }
 }

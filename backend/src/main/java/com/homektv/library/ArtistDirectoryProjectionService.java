@@ -187,11 +187,7 @@ public class ArtistDirectoryProjectionService {
     private final JdbcTemplate queryJdbc;
     private final TransactionTemplate refreshTransaction;
     private final Runnable beforeRefreshTaskCompletion;
-    private final ExecutorService refreshExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread thread = new Thread(r, "artist-directory-refresh");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private final ExecutorService refreshExecutor = com.homektv.common.LazyExecutors.singleThreadExecutor("artist-directory-refresh");
     private final AtomicBoolean refreshRequested = new AtomicBoolean();
     private final AtomicBoolean refreshRunning = new AtomicBoolean();
     private final AtomicLong projectionEpoch = new AtomicLong(1L);

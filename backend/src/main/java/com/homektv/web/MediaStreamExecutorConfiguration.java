@@ -13,6 +13,9 @@ public class MediaStreamExecutorConfiguration {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
         executor.setCorePoolSize(streamLimit);
         executor.setMaxPoolSize(streamLimit);
+        executor.setKeepAliveSeconds(30);
+        executor.setAllowCoreThreadTimeOut(true);
+        executor.setDaemon(true);
         executor.setQueueCapacity(streamLimit);
         executor.setThreadNamePrefix("media-stream-mvc-");
         executor.initialize();

@@ -10,6 +10,11 @@ package com.homektv.tv.player
 object KtvDualSlotScheduler {
     private const val PRELOAD_HOLD_MS = 500L
     private const val DEFAULT_LINE_DURATION_MS = 4500L
+    private const val INTRO_LEAD_IN_MS = 10_000L
+    private const val INTERLUDE_HIDE_MIN_GAP_MS = 12_000L
+    private const val INTERLUDE_HOLD_AFTER_END_MS = 1_500L
+    private const val COUNTDOWN_LEAD_IN_MS = 4_000L
+    private const val INTERLUDE_COUNTDOWN_MIN_GAP_MS = 8_000L
 
     data class SlotState(
         val topIndex: Int,
@@ -30,32 +35,67 @@ object KtvDualSlotScheduler {
         val topActive: Boolean
         val bottomActive: Boolean
         if (activeIndex < 0) {
-            topIndex = 0
-            bottomIndex = if (lines.size > 1) 1 else -1
+            val firstStart = lines.first().startMs
+            if (positionMs >= firstStart - INTRO_LEAD_IN_MS) {
+                topIndex = 0
+                bottomIndex = if (lines.size > 1) 1 else -1
+            } else {
+                topIndex = -1
+                bottomIndex = -1
+            }
             topActive = false
             bottomActive = false
         } else {
-            val start = lines[activeIndex].startMs
-            val end = resolveLineEndMs(lines, activeIndex)
-            val duration = maxOf(1L, end - start)
-            val shouldPreload = activeIndex == 0 ||
-                positionMs >= start + PRELOAD_HOLD_MS ||
-                positionMs >= start + (duration * 2L / 5L)
-            val nextIndex = if (activeIndex + 1 < lines.size) activeIndex + 1 else -1
-            if (activeIndex % 2 == 0) {
-                topIndex = activeIndex
-                bottomIndex = if (shouldPreload) nextIndex else activeIndex - 1
-                topActive = true
+            val interludeSlot = resolveInterludeSlot(lines, activeIndex, positionMs)
+            if (interludeSlot != null) {
+                topIndex = interludeSlot.first
+                bottomIndex = interludeSlot.second
+                topActive = false
                 bottomActive = false
             } else {
-                topIndex = if (shouldPreload) nextIndex else activeIndex - 1
-                bottomIndex = activeIndex
-                topActive = false
-                bottomActive = true
+                val start = lines[activeIndex].startMs
+                val end = resolveLineEndMs(lines, activeIndex)
+                val duration = maxOf(1L, end - start)
+                val shouldPreload = activeIndex == 0 ||
+                    positionMs >= start + PRELOAD_HOLD_MS ||
+                    positionMs >= start + (duration * 2L / 5L)
+                val nextIndex = if (activeIndex + 1 < lines.size) activeIndex + 1 else -1
+                if (activeIndex % 2 == 0) {
+                    topIndex = activeIndex
+                    bottomIndex = if (shouldPreload) nextIndex else activeIndex - 1
+                    topActive = true
+                    bottomActive = false
+                } else {
+                    topIndex = if (shouldPreload) nextIndex else activeIndex - 1
+                    bottomIndex = activeIndex
+                    topActive = false
+                    bottomActive = true
+                }
             }
         }
         val (dots, alignRight) = computeCountdown(lines, activeIndex, positionMs, isPlaying)
         return SlotState(topIndex, bottomIndex, topActive, bottomActive, dots, alignRight)
+    }
+
+    private fun resolveInterludeSlot(lines: List<LyricLine>, activeIndex: Int, positionMs: Long): Pair<Int, Int>? {
+        if (activeIndex >= lines.size - 1) return null
+        val current = lines[activeIndex]
+        val nextIndex = activeIndex + 1
+        val next = lines[nextIndex]
+        val currentEnd = current.endMs?.takeIf { it > current.startMs } ?: (current.startMs + 3000L)
+        if (next.startMs - currentEnd < INTERLUDE_HIDE_MIN_GAP_MS) return null
+        if (positionMs >= currentEnd + INTERLUDE_HOLD_AFTER_END_MS && positionMs < next.startMs - INTRO_LEAD_IN_MS) {
+            return -1 to -1
+        }
+        if (positionMs >= next.startMs - INTRO_LEAD_IN_MS && positionMs < next.startMs) {
+            val afterNextIndex = if (nextIndex + 1 < lines.size) nextIndex + 1 else -1
+            return if (nextIndex % 2 == 0) {
+                nextIndex to afterNextIndex
+            } else {
+                afterNextIndex to nextIndex
+            }
+        }
+        return null
     }
 
     fun resolveLineEndMs(lines: List<LyricLine>, index: Int, fallbackDurationMs: Long = 0L): Long {
@@ -92,7 +132,7 @@ object KtvDualSlotScheduler {
     ): Pair<Int, Boolean> {
         if (!isPlaying || lines.isEmpty()) return 0 to false
         val firstStart = lines.first().startMs
-        if (firstStart >= 3000L && positionMs < firstStart && positionMs >= firstStart - 4000L) {
+        if (firstStart >= 3000L && positionMs < firstStart && positionMs >= firstStart - COUNTDOWN_LEAD_IN_MS) {
             return remainingToDots(firstStart - positionMs) to false
         }
         if (activeIndex >= 0 && activeIndex < lines.size - 1) {
@@ -100,9 +140,9 @@ object KtvDualSlotScheduler {
             val nextIndex = activeIndex + 1
             val next = lines[nextIndex]
             val currentEnd = current.endMs?.takeIf { it > current.startMs } ?: (current.startMs + 3000L)
-            if (next.startMs - currentEnd >= 8000L &&
+            if (next.startMs - currentEnd >= INTERLUDE_COUNTDOWN_MIN_GAP_MS &&
                 positionMs >= currentEnd &&
-                positionMs >= next.startMs - 4000L &&
+                positionMs >= next.startMs - COUNTDOWN_LEAD_IN_MS &&
                 positionMs < next.startMs
             ) {
                 return remainingToDots(next.startMs - positionMs) to (nextIndex % 2 == 1)

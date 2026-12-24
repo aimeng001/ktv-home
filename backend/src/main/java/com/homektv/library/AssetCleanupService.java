@@ -34,6 +34,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
 @Service
@@ -47,6 +49,8 @@ public class AssetCleanupService {
     private final JdbcTemplate jdbc;
     private final AssetWriter assetWriter;
     private final ObjectMapper mapper;
+    private final AtomicBoolean dirty = new AtomicBoolean(true);
+    private final AtomicLong dirtySeq = new AtomicLong(0);
     private volatile PlaybackPressureMonitor playbackPressureMonitor;
 
     @Autowired(required = false)
@@ -59,6 +63,14 @@ public class AssetCleanupService {
         this.jdbc = jdbc;
         this.assetWriter = assetWriter;
         this.mapper = mapper;
+        if (this.assetWriter != null) {
+            this.assetWriter.setAssetMutationListener(this::markDirty);
+        }
+    }
+
+    public void markDirty() {
+        dirtySeq.incrementAndGet();
+        dirty.set(true);
     }
 
     public void afterCommitIfUnreferenced(String... relativePaths) {
@@ -67,6 +79,7 @@ public class AssetCleanupService {
                 .distinct()
                 .toArray(String[]::new);
         if (paths.length == 0) return;
+        markDirty();
 
         Runnable cleanup = () -> Arrays.stream(paths).forEach(this::deleteIfUnreferenced);
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
@@ -87,15 +100,21 @@ public class AssetCleanupService {
             if (isReferenced(relativePath)) return;
             assetWriter.deleteReadableCache(relativePath);
         } catch (RuntimeException failure) {
+            markDirty();
             // Cleanup must not turn an already committed business transaction into a failure.
             log.warn("应用资产清理检查失败：{} - {}", relativePath, failure.getMessage());
         }
     }
 
     public int sweepOrphans() {
+        Integer deleted = sweepOrphansInternal();
+        return deleted == null ? 0 : deleted;
+    }
+
+    private Integer sweepOrphansInternal() {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             log.error("资产引用快照或孤儿清理失败: 孤儿资产清理必须在独立事务中运行");
-            return 0;
+            return null;
         }
         Instant cutoff = Instant.now().minus(ORPHAN_GRACE);
 
@@ -104,7 +123,7 @@ public class AssetCleanupService {
             toDelete = streamAndFindUnreferenced(cutoff);
         } catch (RuntimeException failure) {
             log.error("资产引用快照或孤儿清理失败", failure);
-            return 0;
+            return null;
         }
         if (toDelete == null || toDelete.isEmpty()) return 0;
 
@@ -321,10 +340,17 @@ public class AssetCleanupService {
 
     @Scheduled(fixedDelayString = "${home-ktv.asset-cleanup.interval-ms:21600000}")
     public void scheduledSweep() {
+        if (!dirty.get()) {
+            return;
+        }
         if (playbackPressureMonitor != null && playbackPressureMonitor.isPlaybackBusy()) {
             return;
         }
-        sweepOrphans();
+        long seenSeq = dirtySeq.get();
+        Integer result = sweepOrphansInternal();
+        if (result != null && dirtySeq.get() == seenSeq) {
+            dirty.set(false);
+        }
     }
 
     private boolean isOldRegularFile(Path path, Instant cutoff) {

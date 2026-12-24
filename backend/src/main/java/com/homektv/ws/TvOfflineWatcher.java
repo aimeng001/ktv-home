@@ -55,11 +55,7 @@ public class TvOfflineWatcher {
     }
 
     private static ScheduledExecutorService newScheduler() {
-        return Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "tv-offline-watcher");
-            t.setDaemon(true);
-            return t;
-        });
+        return com.homektv.common.LazyExecutors.singleThreadScheduledExecutor("tv-offline-watcher");
     }
 
     /** TV 会话建立：取消待执行的离线清理。

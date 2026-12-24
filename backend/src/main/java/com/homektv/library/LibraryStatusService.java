@@ -7,11 +7,10 @@ import com.homektv.repo.SongRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.OffsetDateTime;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Builds the small public catalogue/status contract without exposing filesystem diagnostics. */
 @Service
@@ -21,6 +20,7 @@ public class LibraryStatusService {
     private final SongFileRepository files;
     private final LibraryScanStateStore stateStore;
     private final LibraryCatalogStatsService catalogStats;
+    private final AtomicReference<RootHealth> cachedRootHealth = new AtomicReference<>();
     private CatalogRevisionService catalogRevisionService;
 
     public LibraryStatusService(AppProperties props, SongRepository songs,
@@ -63,14 +63,22 @@ public class LibraryStatusService {
                     ? snapshot.generation() : 0
                 : catalogRevisionService.current();
 
-        String currentRootState = rootState();
-        String rootIdentityState = identityState(snapshot);
+        String configuredRoot = normalizedConfiguredRoot();
+        RootHealth observed = cachedRootHealth.get();
+        boolean hasMatchingObservation = observed != null && observed.normalizedRoot().equals(configuredRoot);
+        String currentRootState = hasMatchingObservation
+                ? observed.rootState()
+                : deriveRootState(snapshot);
+        String rootIdentityState = hasMatchingObservation
+                ? observed.rootIdentityState()
+                : deriveIdentityState(configuredRoot, snapshot);
         boolean countsKnown = "READABLE".equals(currentRootState)
                 && "MATCH".equals(rootIdentityState);
         boolean scanRequestSupported = LibraryModePolicy.isExternalReadOnly(props)
-                && "READABLE".equals(currentRootState)
-                && ("MATCH".equals(rootIdentityState)
-                    || ("UNKNOWN".equals(rootIdentityState) && needsBootstrapSafely()));
+                && (snapshot == null
+                    ? !"NOT_FOUND".equals(currentRootState) && !"NOT_READABLE".equals(currentRootState)
+                    : "READABLE".equals(currentRootState)
+                        && ("MATCH".equals(rootIdentityState) || "UNKNOWN".equals(rootIdentityState)));
 
         return new PublicStatus(
                 totalSongs,
@@ -92,33 +100,48 @@ public class LibraryStatusService {
                 snapshot == null ? null : snapshot.updatedAt());
     }
 
-    private boolean needsBootstrapSafely() {
-        try {
-            return stateStore.needsBootstrap(props);
-        } catch (RuntimeException unavailable) {
-            return false;
-        }
+    /** Records a filesystem root check performed during an explicit scan or rebind. */
+    public void recordRootObservation(Path root, String rootState, String rootIdentityState) {
+        if (root == null) return;
+        String normalized = root.toAbsolutePath().normalize().toString();
+        cachedRootHealth.set(new RootHealth(
+                normalized,
+                rootState == null || rootState.isBlank() ? "UNKNOWN" : rootState,
+                rootIdentityState == null || rootIdentityState.isBlank() ? "UNKNOWN" : rootIdentityState));
     }
 
-    private String identityState(LibraryScanStateStore.Snapshot snapshot) {
-        if (snapshot == null || props == null) return "UNKNOWN";
-        Path root = LibraryModePolicy.activeLibraryRoot(props);
-        return LibraryIdentity.compare(
-                snapshot.rootIdentity(), LibraryIdentity.resolve(root)).name();
+    /** Clears cached filesystem health after configuration or explicit rebind changes. */
+    public void clearRootObservation() {
+        cachedRootHealth.set(null);
     }
 
-    private String rootState() {
-        if (props == null) return "UNKNOWN";
+    private String normalizedConfiguredRoot() {
+        if (props == null) return "";
         try {
-            Path root = LibraryModePolicy.activeLibraryRoot(props);
-            if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) return "NOT_FOUND";
-            if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)
-                    || !Files.isReadable(root)) return "NOT_READABLE";
-            return "READABLE";
+            return LibraryModePolicy.activeLibraryRoot(props).toAbsolutePath().normalize().toString();
         } catch (RuntimeException failure) {
-            return "UNKNOWN";
+            return "";
         }
     }
+
+    private static String deriveRootState(LibraryScanStateStore.Snapshot snapshot) {
+        if (snapshot == null) return "UNKNOWN";
+        if ("LIBRARY_ROOT_UNAVAILABLE".equals(snapshot.errorCode())) return "NOT_READABLE";
+        return "READABLE";
+    }
+
+    private static String deriveIdentityState(String configuredRoot, LibraryScanStateStore.Snapshot snapshot) {
+        if (snapshot == null || configuredRoot == null || configuredRoot.isBlank()) return "UNKNOWN";
+        String storedRoot = snapshot.configuredRoot();
+        if (storedRoot == null || storedRoot.isBlank()) return "UNKNOWN";
+        String normalizedStored = Path.of(storedRoot).toAbsolutePath().normalize().toString();
+        if (!configuredRoot.equals(normalizedStored)) return "MISMATCH";
+        String storedIdentity = snapshot.rootIdentity();
+        if (storedIdentity != null && !storedIdentity.isBlank()) return "MATCH";
+        return "UNKNOWN";
+    }
+
+    private record RootHealth(String normalizedRoot, String rootState, String rootIdentityState) {}
 
     public record PublicStatus(
             long totalSongs,

@@ -58,14 +58,11 @@ public class LibraryCatalogStatsService {
 
     private final JdbcTemplate jdbc;
     private final AppProperties props;
+    private RuntimeBootstrapWatermarkStore watermarkStore;
     private volatile com.homektv.resource.PlaybackPressureMonitor playbackPressureMonitor;
     private volatile long lastRefreshNanos;
     private static final long BUSY_REFRESH_COOLDOWN_NANOS = 5_000_000_000L;
-    private final ExecutorService refreshExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread thread = new Thread(r, "library-catalog-stats-refresh");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private final ExecutorService refreshExecutor = com.homektv.common.LazyExecutors.singleThreadExecutor("library-catalog-stats-refresh");
     private final AtomicBoolean refreshRequested = new AtomicBoolean();
     private final AtomicBoolean refreshRunning = new AtomicBoolean();
 
@@ -77,6 +74,11 @@ public class LibraryCatalogStatsService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setPlaybackPressureMonitor(com.homektv.resource.PlaybackPressureMonitor playbackPressureMonitor) {
         this.playbackPressureMonitor = playbackPressureMonitor;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setWatermarkStore(RuntimeBootstrapWatermarkStore watermarkStore) {
+        this.watermarkStore = watermarkStore;
     }
 
     /** Coalesces scan/admin revisions so one request wave performs one counter pass. */
@@ -108,6 +110,17 @@ public class LibraryCatalogStatsService {
 
     @EventListener(ApplicationReadyEvent.class)
     void refreshAtStartup() {
+        RuntimeBootstrapWatermarkStore store = this.watermarkStore;
+        if (store != null) {
+            try {
+                if (store.isUpToDate(RuntimeBootstrapWatermarkStore.LIBRARY_CATALOG_STATS) && find().isPresent()) {
+                    log.debug("library catalog stats refresh skipped at startup: watermark matches current scan epoch");
+                    return;
+                }
+            } catch (RuntimeException ignored) {
+                // Fall through to refresh.
+            }
+        }
         requestRefresh();
     }
 
@@ -116,6 +129,14 @@ public class LibraryCatalogStatsService {
                 ? LibraryModePolicy.EXTERNAL_FILE_ROLE : "LIBRARY";
         jdbc.update(REFRESH_SQL, role, ACTIVE_LIBRARY_KEY, role);
         lastRefreshNanos = System.nanoTime();
+        RuntimeBootstrapWatermarkStore store = this.watermarkStore;
+        if (store != null) {
+            try {
+                store.markCurrent(RuntimeBootstrapWatermarkStore.LIBRARY_CATALOG_STATS);
+            } catch (RuntimeException ignored) {
+                // Stats row itself is already updated.
+            }
+        }
     }
 
     public Optional<Stats> find() {

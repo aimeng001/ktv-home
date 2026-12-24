@@ -11,10 +11,18 @@ else
     JAVA_TARGET="/app/app.jar"
 fi
 
+# Skip expensive recursive chown when the bind mount root already matches target UID:GID.
+dir_matches_owner() {
+    target_dir="$1"
+    expected_owner="$2"
+    actual_owner="$(stat -c '%u:%g' "$target_dir" 2>/dev/null || echo '')"
+    [ "$actual_owner" = "$expected_owner" ]
+}
+
 # If root execution is explicitly requested:
 if [ "$PUID" = "0" ] || [ "$PUID" = "root" ]; then
     for directory in /data /music; do
-        if [ -d "$directory" ] && [ ! -L "$directory" ]; then
+        if [ -d "$directory" ] && [ ! -L "$directory" ] && ! dir_matches_owner "$directory" "0:0"; then
             chown -R 0:0 "$directory" 2>/dev/null || true
         fi
     done
@@ -46,7 +54,7 @@ RUN_GID="$(id -g ktv 2>/dev/null || echo 101)"
 # the application-owned writable directories before dropping privileges; the
 # external source mount is deliberately never touched.
 for directory in /data /music; do
-    if [ -d "$directory" ] && [ ! -L "$directory" ]; then
+    if [ -d "$directory" ] && [ ! -L "$directory" ] && ! dir_matches_owner "$directory" "$RUN_UID:$RUN_GID"; then
         chown "$RUN_UID:$RUN_GID" "$directory" 2>/dev/null || true
     fi
 done

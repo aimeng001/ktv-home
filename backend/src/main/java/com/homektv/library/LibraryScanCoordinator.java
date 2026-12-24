@@ -32,6 +32,12 @@ public class LibraryScanCoordinator {
     private final ExecutorService ownedExecutor;
     private final ScheduledExecutorService heartbeatExecutor;
     private final AtomicBoolean scheduled = new AtomicBoolean();
+    private LibraryStatusService statusService;
+
+    @Autowired(required = false)
+    void setStatusService(LibraryStatusService statusService) {
+        this.statusService = statusService;
+    }
 
     @Autowired
     public LibraryScanCoordinator(AppProperties props, LibraryScanService scanService,
@@ -87,14 +93,20 @@ public class LibraryScanCoordinator {
         try {
             Path root = LibraryModePolicy.activeLibraryRoot(props).toAbsolutePath().normalize();
             if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(root)) {
+                recordRootObservation(root, Files.exists(root, LinkOption.NOFOLLOW_LINKS) ? "NOT_READABLE" : "NOT_FOUND", "UNKNOWN");
                 return new ScanSubmission(false, "ROOT_UNAVAILABLE", "IDLE",
                         "LIBRARY_ROOT_UNAVAILABLE", "曲库根目录当前不可读取");
             }
             LibraryScanStateStore.Snapshot snapshot = stateStore.find().orElse(null);
-            if (rootMismatch(root, snapshot)) {
+            LibraryIdentity.IdentityState identityState = snapshot == null
+                    ? LibraryIdentity.IdentityState.UNKNOWN
+                    : identityStateOf(root, snapshot);
+            if (identityState == LibraryIdentity.IdentityState.MISMATCH) {
+                recordRootObservation(root, "READABLE", "MISMATCH");
                 return new ScanSubmission(false, "NEEDS_REBIND", snapshot.state().name(),
                         "LIBRARY_ROOT_IDENTITY_CHANGED", "曲库根目录身份已变化，需要管理员重新确认");
             }
+            recordRootObservation(root, "READABLE", identityState.name());
             if (hasActiveScan()) {
                 return new ScanSubmission(true, "ALREADY_RUNNING", "RUNNING", null,
                         "曲库扫描任务已在运行");
@@ -128,16 +140,34 @@ public class LibraryScanCoordinator {
         return scheduled.get() || (progress != null && progress.running()) || stateStore.hasActiveLease();
     }
 
+    private LibraryIdentity.IdentityState identityStateOf(Path root, LibraryScanStateStore.Snapshot snapshot) {
+        if (snapshot == null) return LibraryIdentity.IdentityState.UNKNOWN;
+        if (!root.toString().equals(snapshot.configuredRoot())) {
+            return LibraryIdentity.IdentityState.MISMATCH;
+        }
+        return LibraryIdentity.compare(snapshot.rootIdentity(), LibraryIdentity.resolve(root));
+    }
+
     private boolean rootMismatch(Path root, LibraryScanStateStore.Snapshot snapshot) {
-        if (snapshot == null) return false;
-        return !root.toString().equals(snapshot.configuredRoot())
-                || LibraryIdentity.compare(snapshot.rootIdentity(), LibraryIdentity.resolve(root))
-                == LibraryIdentity.IdentityState.MISMATCH;
+        return identityStateOf(root, snapshot) == LibraryIdentity.IdentityState.MISMATCH;
+    }
+
+    private void recordRootObservation(Path root, String rootState, String rootIdentityState) {
+        if (statusService != null) {
+            statusService.recordRootObservation(root, rootState, rootIdentityState);
+        }
     }
 
     /** Explicit administrator confirmation for a changed library root. */
     public boolean rebindCurrentRoot() {
-        return props.isExternalReadOnly() && stateStore.rebind(props);
+        boolean rebound = props.isExternalReadOnly() && stateStore.rebind(props);
+        if (rebound && statusService != null) {
+            Path root = LibraryModePolicy.activeLibraryRoot(props).toAbsolutePath().normalize();
+            statusService.recordRootObservation(root,
+                    Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) && Files.isReadable(root) ? "READABLE" : "NOT_READABLE",
+                    "MATCH");
+        }
+        return rebound;
     }
 
     private boolean request(String trigger, Consumer<LibraryScanService.ScanResult> onSuccess) {
@@ -178,14 +208,21 @@ public class LibraryScanCoordinator {
                 heartbeatExecutor,
                 Duration.ofSeconds(30))) {
             LibraryScanService.ScanResult result = scanService.scanAllWithLease(lease::assertOwned);
-            if (stateStore.markCompleted(claim, result, scanService.getScanProgress())
-                    && onSuccess != null) {
-                onSuccess.accept(result);
+            if (stateStore.markCompleted(claim, result, scanService.getScanProgress())) {
+                if (statusService != null) {
+                    statusService.clearRootObservation();
+                }
+                if (onSuccess != null) {
+                    onSuccess.accept(result);
+                }
             }
         } catch (LeaseLostException lost) {
             log.warn("曲库扫描租约已失效，旧任务终止：{}", lost.getMessage());
         } catch (ApiException failure) {
             stateStore.markFailed(claim, failure.getCode(), failure.getMessage());
+            if (statusService != null && "LIBRARY_ROOT_UNAVAILABLE".equals(failure.getCode())) {
+                statusService.clearRootObservation();
+            }
             log.warn("曲库扫描未完成：{} - {}", failure.getCode(), failure.getMessage());
         } catch (RuntimeException failure) {
             stateStore.markFailed(claim, "SCAN_RUNTIME_ERROR", failure.getMessage());
@@ -212,19 +249,11 @@ public class LibraryScanCoordinator {
     }
 
     private static ExecutorService newExecutor() {
-        return Executors.newSingleThreadExecutor(r -> {
-            Thread thread = new Thread(r, "library-scan-coordinator");
-            thread.setDaemon(true);
-            return thread;
-        });
+        return com.homektv.common.LazyExecutors.singleThreadExecutor("library-scan-coordinator");
     }
 
     private static ScheduledExecutorService newHeartbeatExecutor() {
-        return Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread thread = new Thread(r, "library-scan-heartbeat");
-            thread.setDaemon(true);
-            return thread;
-        });
+        return com.homektv.common.LazyExecutors.singleThreadScheduledExecutor("library-scan-heartbeat");
     }
 
     public record ScanSubmission(boolean accepted, String requestStatus, String scanState,

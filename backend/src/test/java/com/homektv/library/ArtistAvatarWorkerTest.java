@@ -688,4 +688,27 @@ class ArtistAvatarWorkerTest {
         verify(profiles).markAvatarReadyIfClaimed("niche", "WEB_FALLBACK", "bkimg.cdn.bcebos.com",
                 "artist-covers/niche.jpg", 1L, "lease-token");
     }
+
+    @Test
+    void recoverStuckQueueSleepsAfterEmptyClaimAndResumesOnTrigger() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        ArtistProfileService profiles = mock(ArtistProfileService.class);
+        MusicSourceConfigService config = mock(MusicSourceConfigService.class);
+        when(jdbc.query(anyString(), org.mockito.ArgumentMatchers.<RowMapper<Object>>any(), any(Object[].class)))
+                .thenReturn(List.of());
+
+        ArtistAvatarWorker worker = new ArtistAvatarWorker(
+                jdbc, profiles, config, mock(ExternalCoverService.class),
+                readyAssetWriter(), List.of(), Runnable::run);
+
+        worker.recoverStuckQueue();
+        worker.recoverStuckQueue();
+        verify(jdbc, org.mockito.Mockito.times(1))
+                .query(anyString(), org.mockito.ArgumentMatchers.<RowMapper<Object>>any(), any(Object[].class));
+
+        worker.trigger();
+        worker.recoverStuckQueue();
+        verify(jdbc, org.mockito.Mockito.times(2))
+                .query(anyString(), org.mockito.ArgumentMatchers.<RowMapper<Object>>any(), any(Object[].class));
+    }
 }

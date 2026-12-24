@@ -11,6 +11,8 @@ public class ArtistAvatarAsyncConfig {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
         executor.setCorePoolSize(3);
         executor.setMaxPoolSize(3);
+        executor.setKeepAliveSeconds(30);
+        executor.setAllowCoreThreadTimeOut(true);
         executor.setQueueCapacity(8);
         executor.setDaemon(true);
         executor.setThreadNamePrefix("artist-avatar-");

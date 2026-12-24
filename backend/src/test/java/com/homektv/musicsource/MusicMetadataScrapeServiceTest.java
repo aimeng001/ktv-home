@@ -56,7 +56,14 @@ class MusicMetadataScrapeServiceTest {
                   auto_apply_threshold DOUBLE PRECISION NOT NULL, skipped_existing INTEGER NOT NULL DEFAULT 0,
                   created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
                   started_at TIMESTAMP WITH TIME ZONE, finished_at TIMESTAMP WITH TIME ZONE,
-                  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP)
+                  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                  total_count BIGINT NOT NULL DEFAULT 0,
+                  auto_applied_count BIGINT NOT NULL DEFAULT 0,
+                  manual_applied_count BIGINT NOT NULL DEFAULT 0,
+                  review_count BIGINT NOT NULL DEFAULT 0,
+                  failed_count BIGINT NOT NULL DEFAULT 0,
+                  pending_count BIGINT NOT NULL DEFAULT 0,
+                  processing_count BIGINT NOT NULL DEFAULT 0)
                 """);
         jdbc.execute("""
                 CREATE TABLE song_external_matches(
@@ -74,6 +81,8 @@ class MusicMetadataScrapeServiceTest {
                   lease_owner VARCHAR(100), lease_until TIMESTAMP WITH TIME ZONE,
                   claim_token UUID)
                 """);
+        jdbc.execute("CREATE TRIGGER trg_scrape_items_counters AFTER INSERT, UPDATE, DELETE ON music_metadata_scrape_items "
+                + "FOR EACH ROW CALL \"com.homektv.musicsource.MusicMetadataScrapeServiceTest$ScrapeItemCounterTrigger\"");
         songRepository = mock(SongRepository.class);
         configService = mock(MusicSourceConfigService.class);
         worker = mock(MusicMetadataScrapeWorker.class);
@@ -196,7 +205,9 @@ class MusicMetadataScrapeServiceTest {
 
     @Test
     void latestReportsAbsenceAndThenReturnsTheNewestBatch() {
-        assertThat(service.latest()).containsEntry("exists", false);
+        assertThat(service.latest())
+                .containsEntry("exists", false)
+                .containsEntry("defaultAutoApplyThreshold", 0.95);
 
         jdbc.update("""
                 INSERT INTO music_metadata_scrape_batches(id,mode,status,auto_apply_threshold)
@@ -207,7 +218,8 @@ class MusicMetadataScrapeServiceTest {
                 .containsEntry("exists", true)
                 .containsEntry("batchId", "latest-batch")
                 .containsEntry("total", 0L)
-                .containsEntry("totalPages", 1);
+                .containsEntry("totalPages", 1)
+                .containsEntry("defaultAutoApplyThreshold", 0.95);
     }
 
     @Test
@@ -240,102 +252,82 @@ class MusicMetadataScrapeServiceTest {
     }
 
     @Test
-    void detailsReturnsNotFoundIfBatchDisappearsBetweenExistenceCheckAndRead() {
+    void detailsReadsPreAggregatedCountersWithoutCountOrGroupByScans() {
         jdbc.update("""
                 INSERT INTO music_metadata_scrape_batches(id,mode,status,auto_apply_threshold)
-                VALUES ('raced-batch','SELECTED','RUNNING',0.95)
-                """);
-        JdbcTemplate deletingJdbc = new JdbcTemplate(jdbc.getDataSource()) {
-            private boolean deleted;
-
-            @Override
-            public <T> T queryForObject(String sql, Class<T> requiredType, Object... args) {
-                T result = super.queryForObject(sql, requiredType, args);
-                if (!deleted && sql.equals("SELECT COUNT(*) FROM music_metadata_scrape_batches WHERE id=?")) {
-                    jdbc.update("DELETE FROM music_metadata_scrape_batches WHERE id=?", args[0]);
-                    deleted = true;
-                }
-                return result;
-            }
-        };
-        MusicMetadataScrapeService serviceWithConcurrentDelete = new MusicMetadataScrapeService(
-                deletingJdbc, songRepository, configService, worker, applyService, new ObjectMapper());
-
-        assertThatThrownBy(() -> serviceWithConcurrentDelete.details("raced-batch", "", 0, 20))
-                .isInstanceOf(ApiException.class)
-                .hasFieldOrPropertyWithValue("code", "METADATA_SCRAPE_NOT_FOUND");
-    }
-
-    @Test
-    void startTreatsAnUnexpectedNullActiveCountAsNoActiveBatch() {
-        jdbc.update("INSERT INTO song_files(song_id,valid) VALUES (501,true)");
-        JdbcTemplate nullActiveCountJdbc = new JdbcTemplate(jdbc.getDataSource()) {
-            @Override
-            public <T> T queryForObject(String sql, Class<T> requiredType) {
-                if (sql.contains("SELECT COUNT(*) FROM music_metadata_scrape_batches WHERE status IN")) return null;
-                return super.queryForObject(sql, requiredType);
-            }
-
-            @Override
-            public <T> T queryForObject(String sql, Class<T> requiredType, Object... args) {
-                return super.queryForObject(sql, requiredType, args);
-            }
-        };
-        MusicMetadataScrapeService serviceWithNullActiveCount = new MusicMetadataScrapeService(
-                nullActiveCountJdbc, songRepository, configService, worker, applyService, new ObjectMapper());
-
-        Map<String, Object> created = serviceWithNullActiveCount.start(false, List.of(501L), null);
-
-        assertThat(created).containsEntry("mode", "SINGLE").containsEntry("total", 1L);
-        verify(worker).process((String) created.get("batchId"));
-    }
-
-    @Test
-    void detailsUsesOnePageWhenFilteredCountUnexpectedlyReturnsNull() {
-        jdbc.update("""
-                INSERT INTO music_metadata_scrape_batches(id,mode,status,auto_apply_threshold)
-                VALUES ('null-filter-count','SELECTED','RUNNING',0.95)
+                VALUES ('counter-batch','SELECTED','RUNNING',0.95)
                 """);
         jdbc.batchUpdate("""
                 INSERT INTO music_metadata_scrape_items(batch_id,song_id,original_title,original_artist,status)
-                VALUES ('null-filter-count',?,?,?,'PENDING')
+                VALUES ('counter-batch',?,?,?,'FAILED')
                 """, List.of(new Object[]{601L, "歌1", "歌手"},
                 new Object[]{602L, "歌2", "歌手"}, new Object[]{603L, "歌3", "歌手"}));
-        JdbcTemplate nullFilteredCountJdbc = new JdbcTemplate(jdbc.getDataSource()) {
+        List<String> executedSqls = new ArrayList<>();
+        JdbcTemplate recordingJdbc = new JdbcTemplate(jdbc.getDataSource()) {
+            @Override
+            public <T> T query(String sql, org.springframework.jdbc.core.ResultSetExtractor<T> rse, Object... args) {
+                executedSqls.add(sql);
+                return super.query(sql, rse, args);
+            }
+
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rowMapper, Object... args) {
+                executedSqls.add(sql);
+                return super.query(sql, rowMapper, args);
+            }
+
             @Override
             public <T> T queryForObject(String sql, Class<T> requiredType, Object... args) {
-                if (sql.equals("SELECT COUNT(*) FROM music_metadata_scrape_items WHERE batch_id=?")) return null;
+                executedSqls.add(sql);
                 return super.queryForObject(sql, requiredType, args);
             }
         };
-        MusicMetadataScrapeService serviceWithNullFilteredCount = new MusicMetadataScrapeService(
-                nullFilteredCountJdbc, songRepository, configService, worker, applyService, new ObjectMapper());
+        MusicMetadataScrapeService recordingService = new MusicMetadataScrapeService(
+                recordingJdbc, songRepository, configService, worker, applyService, new ObjectMapper());
 
-        Map<String, Object> details = serviceWithNullFilteredCount.details("null-filter-count", "", 0, 1);
+        Map<String, Object> details = recordingService.details("counter-batch", "FAILED", 0, 2);
 
-        assertThat(details).containsEntry("total", 3L).containsEntry("totalPages", 1);
-        assertThat((List<?>) details.get("items")).hasSize(1);
+        assertThat(details).containsEntry("total", 3L)
+                .containsEntry("failed", 3L)
+                .containsEntry("completed", 3L)
+                .containsEntry("totalPages", 2);
+        assertThat(executedSqls).hasSize(2);
+        assertThat(executedSqls).noneMatch(sql -> sql.toUpperCase().contains("COUNT(") || sql.toUpperCase().contains("GROUP BY"));
+        assertThat(executedSqls.get(1)).doesNotContain("SELECT *");
     }
 
     @Test
-    void detailsTreatsUnexpectedNullBatchCountAsMissing() {
-        jdbc.update("""
-                INSERT INTO music_metadata_scrape_batches(id,mode,status,auto_apply_threshold)
-                VALUES ('null-batch-count','SELECTED','RUNNING',0.95)
-                """);
-        JdbcTemplate nullBatchCountJdbc = new JdbcTemplate(jdbc.getDataSource()) {
-            @Override
-            public <T> T queryForObject(String sql, Class<T> requiredType, Object... args) {
-                if (sql.equals("SELECT COUNT(*) FROM music_metadata_scrape_batches WHERE id=?")) return null;
-                return super.queryForObject(sql, requiredType, args);
-            }
-        };
-        MusicMetadataScrapeService serviceWithNullBatchCount = new MusicMetadataScrapeService(
-                nullBatchCountJdbc, songRepository, configService, worker, applyService, new ObjectMapper());
-
-        assertThatThrownBy(() -> serviceWithNullBatchCount.details("null-batch-count", "", 0, 20))
+    void detailsReturnsNotFoundWhenBatchRowIsMissing() {
+        assertThatThrownBy(() -> service.details("missing-batch-single-query", "", 0, 20))
                 .isInstanceOf(ApiException.class)
                 .hasFieldOrPropertyWithValue("code", "METADATA_SCRAPE_NOT_FOUND");
+    }
+
+    @Test
+    void jobStatusReadsPreAggregatedCountersDirectly() {
+        assertThat(service.jobStatus().status()).isEqualTo("IDLE");
+
+        jdbc.update("""
+                INSERT INTO music_metadata_scrape_batches(id,mode,status,auto_apply_threshold)
+                VALUES ('job-status-batch','ALL','RUNNING',0.95)
+                """);
+        jdbc.batchUpdate("""
+                INSERT INTO music_metadata_scrape_items(batch_id,song_id,original_title,original_artist,status)
+                VALUES ('job-status-batch',?,?,?,?)
+                """, List.of(
+                new Object[]{701L, "已完成", "歌手", "AUTO_APPLIED"},
+                new Object[]{702L, "失败", "歌手", "FAILED"},
+                new Object[]{703L, "处理中", "歌手", "PROCESSING"},
+                new Object[]{704L, "等待", "歌手", "PENDING"}));
+
+        var summary = service.jobStatus();
+
+        assertThat(summary.status()).isEqualTo("RUNNING");
+        assertThat(summary.running()).isTrue();
+        assertThat(summary.total()).isEqualTo(4L);
+        assertThat(summary.completed()).isEqualTo(2L);
+        assertThat(summary.failed()).isEqualTo(1L);
+        assertThat(summary.pending()).isEqualTo(2L);
     }
 
     @Test
@@ -652,6 +644,28 @@ class MusicMetadataScrapeServiceTest {
         assertThat(jdbc.queryForObject(
                 "SELECT status FROM music_metadata_scrape_batches WHERE id='reclaim-batch'", String.class))
                 .isEqualTo("RUNNING");
+    }
+
+    @Test
+    void scheduledReclaimBecomesDormantWhenNoActiveBatchExistsAndWakesOnNewBatch() {
+        JdbcTemplate spyJdbc = org.mockito.Mockito.spy(jdbc);
+        MusicMetadataScrapeService spyService = new MusicMetadataScrapeService(
+                spyJdbc, songRepository, configService, worker, applyService, new ObjectMapper());
+        jdbc.update("""
+                INSERT INTO music_metadata_scrape_batches(id,mode,status,auto_apply_threshold)
+                VALUES ('done-batch','SELECTED','COMPLETED',0.95)
+                """);
+
+        spyService.scheduledReclaimExpiredItems();
+        org.mockito.Mockito.clearInvocations(spyJdbc);
+        spyService.scheduledReclaimExpiredItems();
+        verifyNoInteractions(spyJdbc);
+
+        jdbc.update("INSERT INTO song_files(song_id,valid) VALUES (77,true)");
+        spyService.start(false, List.of(77L), 0.95);
+        org.mockito.Mockito.clearInvocations(spyJdbc);
+        spyService.scheduledReclaimExpiredItems();
+        verify(spyJdbc).queryForObject(org.mockito.ArgumentMatchers.contains("music_metadata_scrape_batches"), eq(Boolean.class));
     }
 
     @Test
@@ -977,5 +991,60 @@ class MusicMetadataScrapeServiceTest {
                     assertThat(apiException.getCode()).isEqualTo("METADATA_SCRAPE_SKIPPED_UNRECOGNIZED_AND_COMPLETED");
                     assertThat(apiException.getMessage()).contains("包含 1 首未识别与 1 首已刮削歌曲");
                 });
+    }
+
+    public static class ScrapeItemCounterTrigger implements org.h2.api.Trigger {
+        @Override
+        public void init(java.sql.Connection conn, String schemaName, String triggerName,
+                         String tableName, boolean before, int type) {}
+
+        @Override
+        public void fire(java.sql.Connection conn, Object[] oldRow, Object[] newRow) throws java.sql.SQLException {
+            if (oldRow == null && newRow != null) {
+                adjust(conn, String.valueOf(newRow[1]), String.valueOf(newRow[5]), 1);
+            } else if (oldRow != null && newRow == null) {
+                adjust(conn, String.valueOf(oldRow[1]), String.valueOf(oldRow[5]), -1);
+            } else if (oldRow != null) {
+                String oldBatch = String.valueOf(oldRow[1]);
+                String newBatch = String.valueOf(newRow[1]);
+                String oldStatus = String.valueOf(oldRow[5]);
+                String newStatus = String.valueOf(newRow[5]);
+                if (!oldBatch.equals(newBatch) || !oldStatus.equals(newStatus)) {
+                    adjust(conn, oldBatch, oldStatus, -1);
+                    adjust(conn, newBatch, newStatus, 1);
+                }
+            }
+        }
+
+        private static void adjust(java.sql.Connection conn, String batchId, String status, int delta)
+                throws java.sql.SQLException {
+            String statusCol = switch (status) {
+                case "AUTO_APPLIED" -> "auto_applied_count";
+                case "MANUAL_APPLIED" -> "manual_applied_count";
+                case "REVIEW" -> "review_count";
+                case "FAILED" -> "failed_count";
+                case "PENDING" -> "pending_count";
+                case "PROCESSING" -> "processing_count";
+                default -> null;
+            };
+            String sql = statusCol == null
+                    ? "UPDATE music_metadata_scrape_batches SET total_count=GREATEST(0,total_count+?) WHERE id=?"
+                    : "UPDATE music_metadata_scrape_batches SET total_count=GREATEST(0,total_count+?),"
+                    + statusCol + "=GREATEST(0," + statusCol + "+?) WHERE id=?";
+            try (var ps = conn.prepareStatement(sql)) {
+                if (statusCol == null) {
+                    ps.setInt(1, delta);
+                    ps.setString(2, batchId);
+                } else {
+                    ps.setInt(1, delta);
+                    ps.setInt(2, delta);
+                    ps.setString(3, batchId);
+                }
+                ps.executeUpdate();
+            }
+        }
+
+        @Override public void close() {}
+        @Override public void remove() {}
     }
 }

@@ -22,7 +22,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Service;
 
 import java.sql.Array;
@@ -45,6 +45,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Conservative multi-worker avatar scraper:
@@ -71,6 +73,37 @@ public class ArtistAvatarWorker {
     private final Executor executor;
     private final Map<MusicProvider, ArtistMetadataProvider> providers = new EnumMap<>(MusicProvider.class);
     private final AtomicInteger activeWorkers = new AtomicInteger(0);
+    private final AtomicBoolean queuePotentiallyPending = new AtomicBoolean(true);
+    private final AtomicLong triggerSeq = new AtomicLong(0);
+    private final AtomicReference<Instant> earliestDeferredAt = new AtomicReference<>();
+    private final AtomicBoolean recoveryScheduled = new AtomicBoolean(false);
+    private volatile java.util.concurrent.ScheduledFuture<?> pendingRecovery;
+    private TaskScheduler taskScheduler;
+
+    @Autowired(required = false)
+    void setTaskScheduler(@Qualifier("taskScheduler") TaskScheduler taskScheduler) {
+        this.taskScheduler = taskScheduler;
+        scheduleDeferredRecoveryIfNeeded();
+    }
+
+    private void scheduleDeferredRecoveryIfNeeded() {
+        if (shuttingDown) return;
+        Instant nextAt = earliestDeferredAt.get();
+        if (nextAt == null && !queuePotentiallyPending.get()) return;
+        TaskScheduler scheduler = this.taskScheduler;
+        if (scheduler == null || !recoveryScheduled.compareAndSet(false, true)) return;
+        Instant runAt = nextAt != null
+                ? (nextAt.isAfter(Instant.now().plusSeconds(5)) ? nextAt : Instant.now().plusSeconds(5))
+                : Instant.now().plusSeconds(60);
+        try {
+            pendingRecovery = scheduler.schedule(() -> {
+                recoveryScheduled.set(false);
+                recoverStuckQueue();
+            }, runAt);
+        } catch (RuntimeException rejected) {
+            recoveryScheduled.set(false);
+        }
+    }
     private final ConcurrentHashMap<Long, String> activeClaims = new ConcurrentHashMap<>();
     private final Set<Thread> activeWorkerThreads = ConcurrentHashMap.newKeySet();
     private volatile boolean shuttingDown = false;
@@ -134,6 +167,15 @@ public class ArtistAvatarWorker {
                         jdbc.update("DELETE FROM artist_avatar_jobs WHERE provider <> 'AUTO'");
                     }
                 } catch (DataAccessException ignored) {}
+                try {
+                    OffsetDateTime nextDeferred = jdbc.queryForObject(
+                            "SELECT MIN(next_run_at) FROM artist_avatar_jobs WHERE status='PENDING' AND next_run_at > now()",
+                            OffsetDateTime.class);
+                    if (nextDeferred != null) {
+                        earliestDeferredAt.accumulateAndGet(nextDeferred.toInstant(), ArtistAvatarWorker::earliest);
+                        scheduleDeferredRecoveryIfNeeded();
+                    }
+                } catch (DataAccessException ignored) {}
             }
             trigger();
         } catch (DataAccessException failure) {
@@ -187,7 +229,10 @@ public class ArtistAvatarWorker {
     }
 
     public void trigger() {
-        if (shuttingDown || !hasCoverCapacityPreflight() || !hasRunnableSourcePreflight()) return;
+        if (shuttingDown) return;
+        triggerSeq.incrementAndGet();
+        queuePotentiallyPending.set(true);
+        if (!hasCoverCapacityPreflight() || !hasRunnableSourcePreflight()) return;
         int target = targetConcurrency();
         for (int attempt = 0; attempt < target; attempt++) {
             if (shuttingDown || !hasCoverCapacityPreflight() || !hasRunnableSourcePreflight()) break;
@@ -266,8 +311,12 @@ public class ArtistAvatarWorker {
                     queueDrained.set(true);
                     return;
                 }
+                long seenSeq = triggerSeq.get();
                 Job job = claimNext();
                 if (job == null) {
+                    if (triggerSeq.get() == seenSeq) {
+                        queuePotentiallyPending.set(false);
+                    }
                     queueDrained.set(true);
                     return;
                 }
@@ -291,9 +340,22 @@ public class ArtistAvatarWorker {
         }
     }
 
-    @Scheduled(fixedDelayString = "${app.artist-avatar.recovery-ms:60000}")
     void recoverStuckQueue() {
+        if (shuttingDown) return;
+        if (!queuePotentiallyPending.get()) {
+            Instant nextAt = earliestDeferredAt.get();
+            if (nextAt == null) {
+                return;
+            }
+            if (Instant.now().isBefore(nextAt)) {
+                scheduleDeferredRecoveryIfNeeded();
+                return;
+            }
+            earliestDeferredAt.compareAndSet(nextAt, null);
+            queuePotentiallyPending.set(true);
+        }
         trigger();
+        scheduleDeferredRecoveryIfNeeded();
     }
 
     private boolean isPlaybackBusy() {
@@ -850,6 +912,8 @@ public class ArtistAvatarWorker {
                         lease_until=NULL, claim_token=NULL, last_error=?, updated_at=now()
                     WHERE id=? AND status='PROCESSING' AND claim_token=?::uuid
                     """, OffsetDateTime.ofInstant(retryAt, ZoneOffset.UTC), reason, job.id(), job.claimToken());
+            earliestDeferredAt.accumulateAndGet(retryAt, ArtistAvatarWorker::earliest);
+            scheduleDeferredRecoveryIfNeeded();
         } catch (DataAccessException failure) {
             log.debug("artist avatar defer skipped: {}", failure.getMessage());
         }
@@ -872,6 +936,10 @@ public class ArtistAvatarWorker {
                     WHERE id=? AND status='PROCESSING' AND claim_token=?::uuid
                     """, MAX_ATTEMPTS, MAX_ATTEMPTS,
                     OffsetDateTime.ofInstant(retryAt, ZoneOffset.UTC), clean(reason), job.id(), job.claimToken());
+            if (!willFail) {
+                earliestDeferredAt.accumulateAndGet(retryAt, ArtistAvatarWorker::earliest);
+                scheduleDeferredRecoveryIfNeeded();
+            }
         } catch (DataAccessException failure) {
             log.debug("artist avatar deferRetry skipped: {}", failure.getMessage());
         }

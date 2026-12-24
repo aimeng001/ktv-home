@@ -7,11 +7,14 @@ import com.homektv.musicsource.ProviderRateLimitedException;
 import com.homektv.musicsource.ProviderRateStateUnavailableException;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
+import org.springframework.mock.web.MockHttpServletResponse;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class GlobalExceptionHandlerTest {
 
@@ -91,5 +94,27 @@ class GlobalExceptionHandlerTest {
                 .containsEntry("code", "MUSIC_PROVIDER_HTTP_ERROR");
         assertThat(badGateway.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
         assertThat(badGateway.getBody()).containsEntry("status", 503);
+    }
+
+    @Test
+    void suppressesIoExceptionOnCommittedStreamAndResetsContentTypeForUncommittedMedia() throws Exception {
+        GlobalExceptionHandler handler = new GlobalExceptionHandler();
+
+        MockHttpServletResponse committed = new MockHttpServletResponse();
+        committed.setContentType("video/mp4");
+        committed.setCommitted(true);
+        handler.handleIoException(new IOException("Live transcode failed for fileId=85241"), committed);
+
+        MockHttpServletResponse uncommittedMedia = new MockHttpServletResponse();
+        uncommittedMedia.setContentType("video/mp4");
+        handler.handleIoException(new IOException("Live transcode failed before first byte"), uncommittedMedia);
+        assertThat(uncommittedMedia.getStatus()).isEqualTo(HttpStatus.BAD_GATEWAY.value());
+        assertThat(uncommittedMedia.getContentType()).isNull();
+
+        MockHttpServletResponse uncommittedJson = new MockHttpServletResponse();
+        uncommittedJson.setContentType("application/json");
+        assertThatThrownBy(() -> handler.handleIoException(new IOException("boom"), uncommittedJson))
+                .isInstanceOf(IOException.class)
+                .hasMessage("boom");
     }
 }

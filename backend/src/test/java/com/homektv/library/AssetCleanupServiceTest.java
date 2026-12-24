@@ -194,6 +194,32 @@ class AssetCleanupServiceTest {
         assertThat(referenced).exists();
     }
 
+    @Test
+    void scheduledSweepSleepsAfterCleanRunAndWakesOnAssetWrite() throws Exception {
+        Path orphan = writeOldAsset("covers/orphan-sleep.jpg");
+        AppProperties props = new AppProperties();
+        props.setDataPath(dataRoot.toString());
+        props.setKtvLibraryPath(tempDir.resolve("music").toString());
+        props.setSourceLibraryPath(tempDir.resolve("source").toString());
+        props.setLibraryMode(LibraryMode.MANAGED);
+        AssetWriter writer = new AssetWriter(props);
+        JdbcTemplate spyJdbc = org.mockito.Mockito.spy(jdbc);
+        AssetCleanupService spyCleanup = new AssetCleanupService(spyJdbc, writer, new ObjectMapper());
+
+        spyCleanup.scheduledSweep();
+        assertThat(orphan).doesNotExist();
+
+        Path laterOrphan = writeOldAsset("covers/later-orphan.jpg");
+        org.mockito.Mockito.clearInvocations(spyJdbc);
+        spyCleanup.scheduledSweep();
+        org.mockito.Mockito.verifyNoInteractions(spyJdbc);
+        assertThat(laterOrphan).exists();
+
+        writer.writeLyric("abc123", "[00:00.00]test");
+        spyCleanup.scheduledSweep();
+        assertThat(laterOrphan).doesNotExist();
+    }
+
     private Path writeAsset(String relativePath) throws Exception {
         Path file = dataRoot.resolve(relativePath);
         Files.createDirectories(file.getParent());

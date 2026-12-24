@@ -96,16 +96,8 @@ public class LibraryScanService {
     private final AssetWriter assetWriter;
     private final SettingService settingService;
     private final SongProjectionService songProjectionService;
-    private final ExecutorService scanExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread thread = new Thread(r, "library-scan");
-        thread.setDaemon(true);
-        return thread;
-    });
-    private final ExecutorService probeExecutor = Executors.newFixedThreadPool(PROBE_CONCURRENCY, r -> {
-        Thread thread = new Thread(r, "media-probe-worker");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private final ExecutorService scanExecutor = com.homektv.common.LazyExecutors.singleThreadExecutor("library-scan");
+    private final ExecutorService probeExecutor = com.homektv.common.LazyExecutors.fixedThreadPool(PROBE_CONCURRENCY, "media-probe-worker");
     private final AtomicReference<ScanProgress> scanProgress = new AtomicReference<>(ScanProgress.idle());
     private final AtomicBoolean scanRunning = new AtomicBoolean();
     private final TransactionTemplate batchTransaction;
@@ -281,6 +273,9 @@ public class LibraryScanService {
 
     @Autowired(required = false)
     private ArtistProfileBootstrap artistProfileBootstrap;
+
+    @Autowired(required = false)
+    private IktvSongMatchWorker iktvSongMatchWorker;
 
     /** 全量/增量扫描曲库根目录。Fast Index 与数据库持久化 Media Probe Queue 分阶段执行。 */
     public ScanResult scanAll() {
@@ -472,6 +467,9 @@ public class LibraryScanService {
                     // a failed scan.
                     log.warn("歌手档案异步刷新未排队，等待定时补偿：{}", failure.getMessage());
                 }
+            }
+            if (iktvSongMatchWorker != null) {
+                iktvSongMatchWorker.wake();
             }
 
             log.info("扫描完成：共 {} 文件，新增 {}，更新 {}，跳过 {}，未识别 {}",

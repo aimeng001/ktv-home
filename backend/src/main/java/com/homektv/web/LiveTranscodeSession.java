@@ -91,10 +91,13 @@ final class LiveTranscodeSession implements AutoCloseable {
             try {
                 streamCommand(command, responseOutput, bytesWritten);
             } catch (IOException primaryFailure) {
+                if (closeRequested.get()) {
+                    log.debug("Live transcode cancelled: fileId={}, startSeconds={}", fileId, startSeconds);
+                    return;
+                }
                 if (bytesWritten.get()
                         || fallbackCommand == null
                         || fallbackCommand.isEmpty()
-                        || closeRequested.get()
                         || !prepareFallbackAttempt()) {
                     throw primaryFailure;
                 }
@@ -128,16 +131,32 @@ final class LiveTranscodeSession implements AutoCloseable {
             }
             readStderrTail(stderrDrain);
             int exitCode = current.exitValue();
-            if (exitCode != 0) throw new TranscodeProcessExitException(exitCode);
+            if (exitCode != 0) {
+                if (closeRequested.get()) {
+                    log.debug("Live transcode stopped after close request: fileId={}, startSeconds={}, exitCode={}",
+                            fileId, startSeconds, exitCode);
+                    return;
+                }
+                throw new TranscodeProcessExitException(exitCode);
+            }
         } catch (ClientDisconnectedException disconnected) {
             throw disconnected;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
+            if (closeRequested.get()) {
+                log.debug("Live transcode interrupted during close: fileId={}, startSeconds={}", fileId, startSeconds);
+                return;
+            }
             String stderrTail = safeDiagnosticTail(readStderrTail(stderrDrain));
             log.warn("Live transcode interrupted: fileId={}, startSeconds={}, stderrTail={}",
                     fileId, startSeconds, stderrTail);
             throw new IOException("Live transcode interrupted for fileId=" + fileId);
         } catch (IOException failure) {
+            if (closeRequested.get()) {
+                log.debug("Live transcode aborted after close request: fileId={}, startSeconds={}, failureType={}",
+                        fileId, startSeconds, failure.getClass().getSimpleName());
+                return;
+            }
             Integer exitCode = failure instanceof TranscodeProcessExitException exitFailure
                     ? exitFailure.exitCode
                     : null;

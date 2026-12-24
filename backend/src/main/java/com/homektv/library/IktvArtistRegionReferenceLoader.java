@@ -3,10 +3,13 @@ package com.homektv.library;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.ResourceLoader;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -41,6 +44,13 @@ public final class IktvArtistRegionReferenceLoader {
     private final IktvArtistRegionReferenceReader reader;
     private final Executor executor;
     private final AtomicBoolean running = new AtomicBoolean();
+    private final AtomicBoolean activated = new AtomicBoolean();
+    private TaskScheduler taskScheduler;
+    private long initialDelayMs = 30_000L;
+    private long retryDelayMs = 300_000L;
+    private final AtomicBoolean retryScheduled = new AtomicBoolean();
+    private volatile java.util.concurrent.ScheduledFuture<?> pendingRun;
+    private volatile boolean shuttingDown = false;
 
     public IktvArtistRegionReferenceLoader(JdbcTemplate jdbc,
                                            PlatformTransactionManager transactionManager,
@@ -54,9 +64,50 @@ public final class IktvArtistRegionReferenceLoader {
         this.executor = executor;
     }
 
-    @Scheduled(fixedDelayString = "${app.iktv-reference.retry-delay-ms:300000}",
-            initialDelayString = "${app.iktv-reference.initial-delay-ms:30000}")
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setTaskScheduler(@Qualifier("taskScheduler") TaskScheduler taskScheduler) {
+        this.taskScheduler = taskScheduler;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setImportTiming(@Value("${app.iktv-reference.initial-delay-ms:30000}") long initialDelayMs,
+                         @Value("${app.iktv-reference.retry-delay-ms:300000}") long retryDelayMs) {
+        this.initialDelayMs = Math.max(1_000L, initialDelayMs);
+        this.retryDelayMs = Math.max(5_000L, retryDelayMs);
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    void startAfterReady() {
+        scheduleNext(initialDelayMs);
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdown() {
+        shuttingDown = true;
+        java.util.concurrent.ScheduledFuture<?> current = this.pendingRun;
+        this.pendingRun = null;
+        if (current != null && !current.isDone()) {
+            current.cancel(false);
+        }
+        retryScheduled.set(false);
+    }
+
+    private void scheduleNext(long delayMs) {
+        TaskScheduler scheduler = this.taskScheduler;
+        if (shuttingDown || activated.get() || scheduler == null
+                || !retryScheduled.compareAndSet(false, true)) return;
+        try {
+            pendingRun = scheduler.schedule(() -> {
+                retryScheduled.set(false);
+                scheduleImport();
+            }, java.time.Instant.now().plusMillis(delayMs));
+        } catch (RuntimeException rejected) {
+            retryScheduled.set(false);
+        }
+    }
+
     public void scheduleImport() {
+        if (activated.get() || shuttingDown) return;
         if (!running.compareAndSet(false, true)) return;
         try {
             executor.execute(() -> {
@@ -64,6 +115,7 @@ public final class IktvArtistRegionReferenceLoader {
                     importPackagedReferenceIfNeeded();
                 } catch (Exception failure) {
                     log.error("IKTV artist region reference import failed; active snapshot remains available", failure);
+                    scheduleNext(retryDelayMs);
                 } finally {
                     running.set(false);
                 }
@@ -72,6 +124,7 @@ public final class IktvArtistRegionReferenceLoader {
             running.set(false);
             log.warn("IKTV artist region reference import was not scheduled: {}",
                     rejected.getClass().getSimpleName());
+            scheduleNext(retryDelayMs);
         }
     }
 
@@ -86,7 +139,10 @@ public final class IktvArtistRegionReferenceLoader {
         try (InputStream input = data.getInputStream()) {
             snapshot = reader.read(input, expectedSha, expectedRows);
         }
-        if (isActive(snapshot)) return;
+        if (isActive(snapshot)) {
+            activated.set(true);
+            return;
+        }
 
         jdbc.update("""
                 INSERT INTO iktv_artist_reference_snapshots (
@@ -140,6 +196,7 @@ public final class IktvArtistRegionReferenceLoader {
         log.info("Validated IKTV singer region reference activated: version={}, rows={}, unique={}, conflicts={}",
                 snapshot.sha256(), snapshot.sourceRowCount(), snapshot.entries().size(),
                 snapshot.conflictingKeyCount());
+        activated.set(true);
     }
 
     private Properties readManifest() throws Exception {

@@ -14,6 +14,8 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 @RestController
 @RequestMapping("/api/release")
@@ -23,6 +25,7 @@ public class ReleaseController {
 
     private final AppProperties properties;
     private final ResourceLoader resources;
+    private final Map<String, PackageInfo> packageCache = new ConcurrentHashMap<>();
 
     public ReleaseController(AppProperties properties, ResourceLoader resources) {
         this.properties = properties;
@@ -52,12 +55,17 @@ public class ReleaseController {
                 .build();
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType("application/vnd.android.package-archive"))
-                .contentLength(contentLength(resource))
+                .contentLength(info.size())
                 .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
                 .body(resource);
     }
 
     private PackageInfo packageInfo(String abi) {
+        pathFor(abi);
+        return packageCache.computeIfAbsent(abi, this::resolvePackageInfo);
+    }
+
+    private PackageInfo resolvePackageInfo(String abi) {
         String path = pathFor(abi);
         Resource resource = resources.getResource(path);
         boolean available = resource.exists() && resource.isReadable();

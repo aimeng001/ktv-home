@@ -369,25 +369,50 @@ public class LanDiscoveryService {
         }
     }
 
-    // 枚举所有网络接口，收集站点本地 IPv4 地址
-    // Enumerate all network interfaces and collect site-local IPv4 addresses
+    // 枚举物理局域网接口的站点本地 IPv4 地址，跳过 Docker/网桥/VPN 等虚拟接口避免多份 JmDNS 冗余线程与组播
+    // Enumerate physical LAN site-local IPv4 addresses, skipping container bridges and VPN tunnels.
+    static boolean isVirtualOrBridgeInterface(String name) {
+        if (name == null || name.isBlank()) return false;
+        String lower = name.toLowerCase(Locale.ROOT);
+        return lower.startsWith("docker")
+                || lower.startsWith("br-")
+                || lower.startsWith("veth")
+                || lower.startsWith("virbr")
+                || lower.startsWith("cni")
+                || lower.startsWith("flannel")
+                || lower.startsWith("podman")
+                || lower.startsWith("tailscale")
+                || lower.startsWith("wg")
+                || lower.startsWith("tun")
+                || lower.startsWith("tap")
+                || lower.startsWith("zt");
+    }
+
     private static List<InetAddress> siteLocalAddresses() {
         List<InetAddress> addresses = new ArrayList<>();
+        List<InetAddress> fallback = new ArrayList<>();
         try {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
             while (interfaces != null && interfaces.hasMoreElements()) {
                 NetworkInterface network = interfaces.nextElement();
                 if (!network.isUp() || network.isLoopback() || network.isVirtual()) continue;
+                boolean skipVirtual = isVirtualOrBridgeInterface(network.getName());
                 Enumeration<InetAddress> values = network.getInetAddresses();
                 while (values.hasMoreElements()) {
                     InetAddress address = values.nextElement();
-                    if (address instanceof Inet4Address && address.isSiteLocalAddress()) addresses.add(address);
+                    if (address instanceof Inet4Address && address.isSiteLocalAddress()) {
+                        if (skipVirtual) {
+                            fallback.add(address);
+                        } else {
+                            addresses.add(address);
+                        }
+                    }
                 }
             }
         } catch (SocketException e) {
             log.warn("Cannot enumerate network interfaces: {}", e.getMessage());
         }
-        return addresses;
+        return addresses.isEmpty() ? fallback : addresses;
     }
 
     /**

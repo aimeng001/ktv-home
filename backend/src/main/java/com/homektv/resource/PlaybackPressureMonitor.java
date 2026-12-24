@@ -5,7 +5,9 @@ import com.homektv.repo.PlayerStateRepository;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
@@ -18,6 +20,7 @@ import java.time.Instant;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Samples the server's playback state for admission decisions; an unreadable state fails busy. */
@@ -33,8 +36,14 @@ public final class PlaybackPressureMonitor {
     private Long pausedQueueId;
     private Instant pausedObservedAt;
     private final AtomicBoolean playbackBusy = new AtomicBoolean(true);
+    private final AtomicBoolean needsPoll = new AtomicBoolean(true);
     private final AtomicBoolean readFailureLogged = new AtomicBoolean();
     private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
+    private final AtomicBoolean followUpScheduled = new AtomicBoolean();
+    private volatile ScheduledFuture<?> pendingFollowUp;
+    private volatile boolean shuttingDown = false;
+    private TaskScheduler realtimeScheduler;
+    private long pollFallbackMs = 30_000L;
 
     @org.springframework.beans.factory.annotation.Autowired
     public PlaybackPressureMonitor(PlayerStateRepository playerStateRepository) {
@@ -48,6 +57,25 @@ public final class PlaybackPressureMonitor {
                 ? Duration.ZERO : pausedBusyGrace;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setRealtimeScheduler(@Qualifier("realtimeScheduler") TaskScheduler realtimeScheduler) {
+        this.realtimeScheduler = realtimeScheduler;
+        if (needsPoll.get()) {
+            scheduleFollowUp(Duration.ofMillis(pollFallbackMs));
+        }
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setPollFallbackMs(@Value("${app.resource-budget.playback-poll-ms:30000}") long pollFallbackMs) {
+        this.pollFallbackMs = Math.max(1000L, pollFallbackMs);
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdown() {
+        shuttingDown = true;
+        cancelFollowUp();
+    }
+
     @PostConstruct
     void initialize() {
         refresh();
@@ -58,19 +86,86 @@ public final class PlaybackPressureMonitor {
         refresh();
     }
 
-    @Scheduled(fixedDelayString = "${app.resource-budget.playback-poll-ms:30000}", scheduler = "realtimeScheduler")
+    void scheduledRefresh() {
+        if (!needsPoll.get()) {
+            return;
+        }
+        refresh();
+    }
+
     public void refresh() {
         try {
-            boolean sampledBusy = isBusy(playerStateRepository.getSingleton());
+            PlayerState state = playerStateRepository.getSingleton();
+            boolean sampledBusy = isBusy(state);
+            boolean keepPolling = shouldKeepPolling(state, sampledBusy);
+            needsPoll.set(keepPolling);
+            if (keepPolling) {
+                scheduleFollowUp(nextFollowUpDelay(state));
+            } else {
+                cancelFollowUp();
+            }
             boolean changed = playbackBusy.getAndSet(sampledBusy) != sampledBusy;
             readFailureLogged.set(false);
             if (changed) listeners.forEach(PlaybackPressureMonitor::notifyListener);
         } catch (RuntimeException failure) {
+            needsPoll.set(true);
+            scheduleFollowUp(Duration.ofMillis(pollFallbackMs));
             if (readFailureLogged.compareAndSet(false, true)) {
                 log.warn("Unable to sample playback pressure; retaining the last known state (failureType={})",
                         failure.getClass().getSimpleName());
             }
         }
+    }
+
+    private Duration nextFollowUpDelay(PlayerState state) {
+        if (state != null && "paused".equalsIgnoreCase(state.getState() == null ? "" : state.getState().trim())) {
+            Instant pausedAt;
+            synchronized (pauseLock) {
+                pausedAt = pausedObservedAt;
+            }
+            if (pausedAt != null) {
+                Duration remaining = Duration.between(clock.instant(), pausedAt.plus(pausedBusyGrace));
+                if (!remaining.isNegative() && !remaining.isZero()) {
+                    return remaining.plusMillis(100);
+                }
+            }
+        }
+        return Duration.ofMillis(pollFallbackMs);
+    }
+
+    private void scheduleFollowUp(Duration delay) {
+        TaskScheduler scheduler = this.realtimeScheduler;
+        if (shuttingDown || scheduler == null || !followUpScheduled.compareAndSet(false, true)) return;
+        try {
+            Duration safeDelay = delay == null || delay.isNegative() ? Duration.ofMillis(1000) : delay;
+            pendingFollowUp = scheduler.schedule(() -> {
+                followUpScheduled.set(false);
+                scheduledRefresh();
+            }, Instant.now().plus(safeDelay));
+        } catch (RuntimeException rejected) {
+            followUpScheduled.set(false);
+        }
+    }
+
+    private void cancelFollowUp() {
+        ScheduledFuture<?> current = this.pendingFollowUp;
+        this.pendingFollowUp = null;
+        if (current != null && !current.isDone()) {
+            current.cancel(false);
+        }
+        followUpScheduled.set(false);
+    }
+
+    private static boolean shouldKeepPolling(PlayerState state, boolean sampledBusy) {
+        if (state == null) {
+            return true;
+        }
+        String value = state.getState() == null ? "" : state.getState().trim().toLowerCase(Locale.ROOT);
+        return switch (value) {
+            case "idle", "playing" -> false;
+            case "paused" -> sampledBusy;
+            default -> true;
+        };
     }
 
     public boolean isPlaybackBusy() {

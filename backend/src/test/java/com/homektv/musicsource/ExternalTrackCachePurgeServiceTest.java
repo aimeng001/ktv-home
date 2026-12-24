@@ -74,4 +74,22 @@ class ExternalTrackCachePurgeServiceTest {
         assertThat(jdbc.queryForList("SELECT external_id FROM music_source_tracks", String.class))
                 .containsExactly("applied-track");
     }
+
+    @Test
+    void scheduledPurgeSleepsWhenEmptyOrBeforeNextExpiryAndWakesOnWrite() {
+        JdbcTemplate spyJdbc = org.mockito.Mockito.spy(jdbc);
+        ExternalTrackCachePurgeService spyService = new ExternalTrackCachePurgeService(spyJdbc);
+
+        spyService.scheduledPurgeExpired();
+        org.mockito.Mockito.clearInvocations(spyJdbc);
+        spyService.scheduledPurgeExpired();
+        org.mockito.Mockito.verifyNoInteractions(spyJdbc);
+
+        jdbc.update("INSERT INTO music_source_search_cache(cache_key,expires_at) VALUES ('future-key',CURRENT_TIMESTAMP + INTERVAL '2' HOUR)");
+        spyService.wake();
+        spyService.scheduledPurgeExpired();
+        org.mockito.Mockito.clearInvocations(spyJdbc);
+        spyService.scheduledPurgeExpired();
+        org.mockito.Mockito.verifyNoInteractions(spyJdbc);
+    }
 }
